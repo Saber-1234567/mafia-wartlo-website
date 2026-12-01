@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="fa">
+<html lang="fa" dir="rtl">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -14,19 +14,23 @@
         const code = params.get("code");
         const state = params.get("state");
         const error = params.get("error");
+        const message = document.getElementById("message");
 
         if (error) {
-            document.getElementById("message").textContent =
-                "ورود گوگل انجام نشد. به برنامه برگردید و دوباره تلاش کنید.";
+            message.textContent =
+                "ورود گوگل انجام نشد. لطفاً دوباره تلاش کنید.";
         } else if (code && state) {
-            const appUrl = "wartlo://oauth2-redirect"
-                + "?code=" + encodeURIComponent(code)
-                + "&state=" + encodeURIComponent(state);
+            const appUrl = new URL("wartlo://oauth2-redirect");
+            appUrl.searchParams.set("code", code);
+            appUrl.searchParams.set("state", state);
 
-            window.location.replace(appUrl);
+            message.textContent =
+                "در حال انتقال به برنامه مافیا وارتلو...";
+
+            window.location.replace(appUrl.toString());
         } else {
-            document.getElementById("message").textContent =
-                "اطلاعات بازگشت گوگل کامل نیست.";
+            message.textContent =
+                "اطلاعات بازگشت گوگل کامل نیست. ورود را از داخل برنامه شروع کنید.";
         }
     </script>
 </body>
