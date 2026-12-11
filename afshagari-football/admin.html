@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>پنل مدیریت | افشاگری فوتبال</title>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;500;600;700;800&display=swap');
+*{box-sizing:border-box}
+body{margin:0;background:#07111f;color:#eef5ff;font-family:Vazirmatn,Tahoma,sans-serif}
+header{padding:22px 5%;background:#0c1b30;border-bottom:1px solid #1c3554}
+header h1{margin:0;color:#38bdf8;font-size:23px}
+header p{margin:6px 0 0;color:#91a9c5;font-size:13px}
+main{max-width:1050px;margin:28px auto;padding:0 14px}
+.panel{background:#0d1d32;border:1px solid #1d3857;border-radius:15px;padding:20px;margin-bottom:20px}
+h2{font-size:18px;margin:0 0 17px}
+label{display:block;margin:13px 0 7px;color:#c5d5e8;font-size:13px}
+input,textarea,select{width:100%;padding:12px;border-radius:9px;border:1px solid #294563;background:#071426;color:white;font-family:inherit;font-size:14px}
+textarea{min-height:135px;resize:vertical}
+button{border:0;border-radius:9px;padding:11px 16px;font-family:inherit;font-weight:700;cursor:pointer}
+.primary{background:#0284c7;color:white}
+.green{background:#087f5b;color:white}
+.gray{background:#203954;color:white}
+.red{background:#852b3b;color:white}
+.gold{background:#a66b13;color:white}
+.actions{display:flex;gap:9px;flex-wrap:wrap;margin-top:15px}
+.tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:18px}
+.tab{background:#1b304a;color:#dcecff}
+.tab.active{background:#0284c7;color:white}
+.item{border:1px solid #294563;border-radius:11px;padding:14px;margin-top:12px}
+.item h3{margin:5px 0 8px;font-size:16px}
+.item p{white-space:pre-wrap;line-height:1.9;color:#a9bdd3;font-size:13px}
+.meta{font-size:12px;color:#38bdf8}
+.special{color:#fbbf24}
+.note{font-size:12px;color:#9fb2c9;line-height:2}
+.hidden{display:none!important}
+#notice{margin-top:12px;color:#6ee7b7;font-size:13px}
+#loginScreen{max-width:450px;margin:55px auto;padding:0 14px}
+.code{font-size:19px;letter-spacing:2px;color:#fbbf24;direction:ltr;text-align:center}
+</style>
+</head>
+<body>
+<header>
+<h1>افشاگری فوتبال</h1>
+<p>سامانه مدیریت اخبار و مطالب ویژه</p>
+</header>
+
+<section id="loginScreen">
+<div class="panel">
+<h2>ورود به پنل</h2>
+<div id="setupBox" class="hidden">
+<p class="note">برای اولین استفاده، رمز مالک را تعیین کن. این رمز فقط در همین مرورگر ذخیره می‌شود.</p>
+<label>رمز مالک</label>
+<input id="ownerNewPassword" type="password" minlength="6" placeholder="حداقل ۶ کاراکتر">
+<label>تکرار رمز مالک</label>
+<input id="ownerRepeatPassword" type="password" minlength="6" placeholder="تکرار رمز">
+<button class="primary" style="width:100%;margin-top:15px" id="setupOwner">ساخت حساب مالک</button>
+</div>
+<div id="loginBox">
+<label>نوع ورود</label>
+<select id="loginType">
+<option value="owner">مالک</option>
+<option value="admin">مدیر</option>
+</select>
+<label>رمز مالک یا کد ورود مدیر</label>
+<input id="loginPassword" type="password" placeholder="رمز یا کد ورود">
+<button class="primary" style="width:100%;margin-top:15px" id="loginButton">ورود</button>
+</div>
+<p id="loginMessage" class="note"></p>
+</div>
+</section>
+
+<main id="dashboard" class="hidden">
+<div class="panel">
+<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+<div>
+<h2 id="welcome" style="margin-bottom:5px">پنل</h2>
+<div class="meta" id="roleLabel"></div>
+</div>
+<button class="red" id="logoutButton">خروج</button>
+</div>
+</div>
+
+<div class="tabs">
+<button class="tab active" data-tab="newsPanel">مدیریت خبرها</button>
+<button class="tab" data-tab="staffPanel" id="staffTab">مدیریت مدیران</button>
+<button class="tab" data-tab="backupPanel">پشتیبان‌گیری</button>
+</div>
+
+<section class="panel" id="newsPanel">
+<h2 id="formHeading">افزودن خبر</h2>
+<form id="newsForm">
+<input type="hidden" id="editId">
+<label>عنوان خبر</label>
+<input id="newsTitle" maxlength="180" required placeholder="عنوان خبر">
+<label>دسته‌بندی</label>
+<select id="newsCategory">
+<option>اخبار فوتبال</option>
+<option>نقل‌وانتقالات</option>
+<option>تیم ملی</option>
+<option>لیگ برتر</option>
+<option>لیگ قهرمانان</option>
+<option>سایر</option>
+</select>
+<label>نوع خبر</label>
+<select id="newsType">
+<option value="normal">خبر معمولی</option>
+<option value="featured">خبر ویژه</option>
+</select>
+<label>لینک تصویر</label>
+<input id="newsImage" type="url" placeholder="https://example.com/image.jpg">
+<label>متن خبر</label>
+<textarea id="newsContent" required placeholder="متن کامل خبر..."></textarea>
+<div class="actions">
+<button class="primary" type="submit" id="saveNews">ثبت خبر</button>
+<button class="gray hidden" type="button" id="cancelEdit">لغو ویرایش</button>
+</div>
+<div id="notice"></div>
+</form>
+<hr style="border-color:#294563;margin:22px 0">
+<h2>خبرهای منتشرشده در پنل</h2>
+<div id="newsList"></div>
+</section>
+
+<section class="panel hidden" id="staffPanel">
+<h2>افزودن مدیر جدید</h2>
+<label>نام مدیر</label>
+<input id="newAdminName" maxlength="60" placeholder="نام مدیر">
+<div class="actions">
+<button class="primary" id="createAdmin">ساخت مدیر و کد ورود</button>
+</div>
+<p class="note">کد ساخته‌شده را به مدیر تحویل بده. مدیر باید فایل دعوت مدیر را دریافت و در پنل وارد کند.</p>
+<div id="adminCodeResult"></div>
+<hr style="border-color:#294563;margin:22px 0">
+<h2>مدیران ثبت‌شده</h2>
+<div id="adminList"></div>
+</section>
+
+<section class="panel hidden" id="backupPanel">
+<h2>انتقال و پشتیبان‌گیری</h2>
+<p class="note">برای انتقال اطلاعات به گوشی یا مرورگر دیگر، فایل پشتیبان را دریافت و در آن مرورگر وارد کن. اطلاعات این پنل به‌صورت محلی ذخیره می‌شوند.</p>
+<div class="actions">
+<button class="green" id="exportAll">دریافت پشتیبان کامل</button>
+<button class="gray" id="importAllButton">وارد کردن پشتیبان</button>
+<input type="file" id="importAllFile" accept=".json,application/json" class="hidden">
+</div>
+<h2 style="margin-top:25px">دعوت مدیر</h2>
+<p class="note">مدیر می‌تواند فایل دعوتی را که مالک برایش فرستاده، از این قسمت وارد کند.</p>
+<button class="gray" id="importInviteButton">وارد کردن فایل دعوت مدیر</button>
+<input type="file" id="inviteFile" accept=".json,application/json" class="hidden">
+</section>
+</main>
+
+<script>
+const DBKEY="afshagari_football_admin_v2";
+const SESSIONKEY="afshagari_football_session_v2";
+let db={ownerPassword:"",admins:[],news:[]};
+let current=null;
+
+const $=id=>document.getElementById(id);
+const makeId=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,9);
+const makeCode=()=>"AF-"+Array.from(crypto.getRandomValues(new Uint8Array(8))).map(x=>x.toString(16).padStart(2,"0")).join("").toUpperCase();
+
+function loadDB(){
+ try{
+  const saved=JSON.parse(localStorage.getItem(DBKEY)||"null");
+  if(saved&&Array.isArray(saved.admins)&&Array.isArray(saved.news))db=saved;
+ }catch(e){}
+}
+function saveDB(){localStorage.setItem(DBKEY,JSON.stringify(db))}
+function safe(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+function download(name,data){
+ const blob=new Blob([JSON.stringify(data,null,2)],{type:"application/json"});
+ const url=URL.createObjectURL(blob),a=document.createElement("a");
+ a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+function showLogin(){
+ $("loginScreen").classList.remove("hidden");
+ $("dashboard").classList.add("hidden");
+ $("setupBox").classList.toggle("hidden",!!db.ownerPassword);
+ $("loginBox").classList.toggle("hidden",!db.ownerPassword);
+}
+function enter(role,admin){
+ current={role,id:admin?.id||"owner",name:admin?.name||"مالک"};
+ $("loginScreen").classList.add("hidden");
+ $("dashboard").classList.remove("hidden");
+ $("welcome").textContent="خوش آمدی، "+current.name;
+ $("roleLabel").textContent=role==="owner"?"دسترسی مالک":"دسترسی مدیر";
+ $("staffTab").classList.toggle("hidden",role!=="owner");
+ $("staffPanel").classList.add("hidden");
+ $("newsPanel").classList.remove("hidden");
+ document.querySelectorAll(".tab").forEach(t=>t.classList.toggle("active",t.dataset.tab==="newsPanel"));
+ renderNews();renderAdmins();
+}
+$("setupOwner").onclick=()=>{
+ const p=$("ownerNewPassword").value,r=$("ownerRepeatPassword").value;
+ if(p.length<6)return alert("رمز باید حداقل ۶ کاراکتر باشد.");
+ if(p!==r)return alert("رمزها یکسان نیستند.");
+ db.ownerPassword=p;saveDB();enter("owner");
+};
+$("loginButton").onclick=()=>{
+ const p=$("loginPassword").value;
+ if($("loginType").value==="owner"){
+  if(p!==db.ownerPassword)return $("loginMessage").textContent="رمز مالک اشتباه است.";
+  enter("owner");return;
+ }
+ const a=db.admins.find(x=>x.code===p&&x.active!==false);
+ if(!a)return $("loginMessage").textContent="کد مدیر معتبر نیست. اگر مدیر با دستگاه دیگری وارد می‌شود، فایل دعوت را وارد کند.";
+ enter("admin",a);
+};
+$("logoutButton").onclick=()=>{current=null;$("loginPassword").value="";showLogin()};
+document.querySelectorAll(".tab").forEach(t=>t.onclick=()=>{
+ document.querySelectorAll(".tab").forEach(x=>x.classList.toggle("active",x===t));
+ ["newsPanel","staffPanel","backupPanel"].forEach(id=>$(id).classList.toggle("hidden",id!==t.dataset.tab));
+});
+$("newsForm").onsubmit=e=>{
+ e.preventDefault();if(!current)return;
+ const id=$("editId").value;
+ const item={id:id||makeId(),title:$("newsTitle").value.trim(),category:$("newsCategory").value,type:$("newsType").value,image:$("newsImage").value.trim(),content:$("newsContent").value.trim(),date:new Date().toISOString()};
+ if(!item.title||!item.content)return;
+ if(id){const i=db.news.findIndex(x=>x.id===id);if(i>=0)db.news[i]=item}
+ else db.news.unshift(item);
+ saveDB();resetNewsForm();renderNews();$("notice").textContent="خبر با موفقیت ذخیره شد.";
+};
+function resetNewsForm(){
+ $("newsForm").reset();$("editId").value="";
+ $("formHeading").textContent="افزودن خبر";$("saveNews").textContent="ثبت خبر";
+ $("cancelEdit").classList.add("hidden");
+}
+$("cancelEdit").onclick=resetNewsForm;
+function renderNews(){
+ const list=$("newsList");
+ if(!db.news.length){list.innerHTML='<p class="note">هنوز خبری ثبت نشده است.</p>';return}
+ list.innerHTML=db.news.map(n=>`<article class="item">
+ <div class="meta">${safe(n.category)} · <span class="${n.type==="featured"?"special":""}">${n.type==="featured"?"★ خبر ویژه":"خبر معمولی"}</span></div>
+ <h3>${safe(n.title)}</h3><p>${safe(n.content)}</p>
+ ${n.image?`<div class="note">تصویر: ${safe(n.image)}</div>`:""}
+ <div class="actions"><button class="gray" data-edit="${safe(n.id)}">ویرایش</button><button class="red" data-delete="${safe(n.id)}">حذف</button></div>
+ </article>`).join("");
+ list.querySelectorAll("[data-edit]").forEach(b=>b.onclick=()=>{
+  const n=db.news.find(x=>x.id===b.dataset.edit);if(!n)return;
+  $("editId").value=n.id;$("newsTitle").value=n.title;$("newsCategory").value=n.category;
+  $("newsType").value=n.type||"normal";$("newsImage").value=n.image||"";$("newsContent").value=n.content;
+  $("formHeading").textContent="ویرایش خبر";$("saveNews").textContent="ذخیره تغییرات";
+  $("cancelEdit").classList.remove("hidden");window.scrollTo({top:0,behavior:"smooth"});
+ });
+ list.querySelectorAll("[data-delete]").forEach(b=>b.onclick=()=>{
+  if(!confirm("این خبر حذف شود؟"))return;
+  db.news=db.news.filter(x=>x.id!==b.dataset.delete);saveDB();renderNews();
+ });
+}
+$("createAdmin").onclick=()=>{
+ if(current?.role!=="owner")return;
+ const name=$("newAdminName").value.trim();if(!name)return alert("نام مدیر را وارد کن.");
+ const code=makeCode(),admin={id:makeId(),name,code,active:true,createdAt:new Date().toISOString()};
+ db.admins.push(admin);saveDB();
+ $("adminCodeResult").innerHTML=`<div class="item"><div>کد ورود مدیر:</div><div class="code">${safe(code)}</div><div class="actions"><button class="green" id="downloadInvite">دریافت فایل دعوت مدیر</button><button class="gray" id="copyCode">کپی کد</button></div></div>`;
+ $("downloadInvite").onclick=()=>download("admin-invitation.json",{type:"afshagari-admin-invitation",admin});
+ $("copyCode").onclick=()=>navigator.clipboard?.writeText(code).then(()=>alert("کد کپی شد.")).catch(()=>alert(code));
+ $("newAdminName").value="";renderAdmins();
+};
+function renderAdmins(){
+ if(current?.role!=="owner")return;
+ $("adminList").innerHTML=db.admins.length?db.admins.map(a=>`<div class="item"><h3>${safe(a.name)}</h3><div class="meta">${a.active===false?"غیرفعال":"فعال"}</div><div class="actions"><button class="gray" data-invite="${safe(a.id)}">دریافت دوباره فایل دعوت</button><button class="red" data-remove="${safe(a.id)}">حذف مدیر</button></div></div>`).join(""):'<p class="note">هنوز مدیری اضافه نشده است.</p>';
+ $("adminList").querySelectorAll("[data-invite]").forEach(b=>b.onclick=()=>{
+  const a=db.admins.find(x=>x.id===b.dataset.invite);if(a)download("admin-invitation.json",{type:"afshagari-admin-invitation",admin:a});
+ });
+ $("adminList").querySelectorAll("[data-remove]").forEach(b=>b.onclick=()=>{
+  if(!confirm("این مدیر حذف شود؟"))return;
+  db.admins=db.admins.filter(x=>x.id!==b.dataset.remove);saveDB();renderAdmins();
+ });
+}
+$("exportAll").onclick=()=>download("afshagari-backup.json",{type:"afshagari-backup",db});
+$("importAllButton").onclick=()=>$("importAllFile").click();
+$("importAllFile").onchange=async e=>{
+ const f=e.target.files[0];if(!f)return;
+ try{
+  const x=JSON.parse(await f.text());
+  if(x.type!=="afshagari-backup"||!x.db||!Array.isArray(x.db.admins)||!Array.isArray(x.db.news))throw 0;
+  if(current?.role!=="owner")throw 0;
+  db=x.db;saveDB();renderNews();renderAdmins();alert("پشتیبان وارد شد.");
+ }catch(_){alert("فایل پشتیبان معتبر نیست یا اجازهٔ وارد کردن آن را نداری.")}
+ e.target.value="";
+};
+$("importInviteButton").onclick=()=>$("inviteFile").click();
+$("inviteFile").onchange=async e=>{
+ const f=e.target.files[0];if(!f)return;
+ try{
+  const x=JSON.parse(await f.text()),a=x.admin;
+  if(x.type!=="afshagari-admin-invitation"||!a||!a.code||!a.id)throw 0;
+  db.admins=db.admins.filter(v=>v.id!==a.id);db.admins.push(a);saveDB();
+  alert("دعوت مدیر وارد شد. اکنون با انتخاب «مدیر» و وارد کردن کد دعوت وارد شو.");
+ }catch(_){alert("فایل دعوت معتبر نیست.")}
+ e.target.value="";
+};
+loadDB();showLogin();
+</script>
+</body>
+</html>
