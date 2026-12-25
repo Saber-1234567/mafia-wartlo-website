@@ -40,18 +40,37 @@ const cors = {
 
                                                                                   if (!token) return reply({ error: "Unauthorized" }, 401);
 
-                                                                                      // Verify the user's PocketBase session.
-                                                                                          const authRes = await fetch(`${PB_URL}/api/collections/users/auth-refresh`, {
-                                                                                                method: "POST",
-                                                                                                      headers: { Authorization: token },
-                                                                                                          });
+                                                                                      // Verify the user's PocketBase session. A PocketBase
+                                                                                      // auth-refresh returns a fresh token; use it for downstream
+                                                                                      // PocketBase calls made with this user's own rights.
+                                                                                      let authRes: Response;
+                                                                                      try {
+                                                                                        authRes = await fetch(`${PB_URL}/api/collections/users/auth-refresh`, {
+                                                                                          method: "POST",
+                                                                                          headers: { Authorization: token },
+                                                                                          signal: AbortSignal.timeout(6000),
+                                                                                        });
+                                                                                      } catch {
+                                                                                        return reply({ error: "Authentication service temporarily unavailable" }, 502);
+                                                                                      }
+                                                                                      if (authRes.status === 401 || authRes.status === 403) {
+                                                                                        return reply({ error: "Invalid session" }, 401);
+                                                                                      }
+                                                                                      if (!authRes.ok) {
+                                                                                        console.error("PocketBase auth-refresh failed:", authRes.status);
+                                                                                        return reply({ error: "Authentication service temporarily unavailable" }, 502);
+                                                                                      }
+                                                                                      let authData: { record?: { id?: string }; token?: string };
+                                                                                      try {
+                                                                                        authData = await authRes.json();
+                                                                                      } catch {
+                                                                                        return reply({ error: "Authentication service returned invalid data" }, 502);
+                                                                                      }
+                                                                                      const userId = authData?.record?.id;
+                                                                                      const freshToken: string = typeof authData.token === "string" && authData.token
+                                                                                        ? authData.token : token;
 
-                                                                                                              if (!authRes.ok) return reply({ error: "Invalid session" }, 401);
-
-                                                                                                                  const authData = await authRes.json();
-                                                                                                                      const userId = authData.record?.id;
-
-                                                                                                                          if (!userId) return reply({ error: "User not found" }, 401);
+                                                                                      if (!userId) return reply({ error: "User not found" }, 401);
 
 // MAFIA WARTLO: authenticated TURN ICE configuration for friendly-room members.
 // Keep this branch BEFORE the adminAccess check so ordinary players can use voice.
@@ -66,23 +85,39 @@ if (action === "voice-ice") {
     return reply({ error: "Valid sessionId required" }, 400);
   }
 
+  // Membership is checked strictly for the authenticated user in this
+  // sessionId, using the fresh token returned by auth-refresh. No public
+  // or elevated credential is used and PocketBase rules are not widened.
   const memberUrl = new URL(`${PB_URL}/api/collections/friendlyGamePlayers/records`);
   memberUrl.searchParams.set("filter", `userId="${userId}" && sessionId="${sessionId.replace(/\\/g, "\\\\").replace(/"/g, "\\\"")}"`);
   memberUrl.searchParams.set("perPage", "1");
 
-  const memberRes = await fetch(memberUrl.toString(), {
-    headers: { Authorization: token },
-  });
+  let memberRes: Response;
+  try {
+    memberRes = await fetch(memberUrl.toString(), {
+      headers: { Authorization: freshToken },
+      signal: AbortSignal.timeout(6000),
+    });
+  } catch {
+    return reply({ error: "Room membership check temporarily unavailable" }, 502);
+  }
+  if (memberRes.status === 401 || memberRes.status === 403) {
+    return reply({ error: "Room membership check denied" }, 403);
+  }
   if (!memberRes.ok) {
     console.error("Friendly room membership check failed:", memberRes.status);
-    return reply({ error: "Room membership check failed" }, 403);
+    return reply({ error: "Room membership check failed" }, 502);
   }
 
-  const memberData = await memberRes.json();
-  if (!memberData.items?.length) {
+  let memberData: { items?: unknown[] };
+  try {
+    memberData = await memberRes.json();
+  } catch {
+    return reply({ error: "Room membership check failed" }, 502);
+  }
+  if (!Array.isArray(memberData?.items) || memberData.items.length === 0) {
     return reply({ error: "You are not a member of this friendly room" }, 403);
   }
-
   // This is the API key of the specific Metered TURN credential, NOT the account Secret Key.
   const meteredCredentialApiKey = Deno.env.get("METERED_CREDENTIAL_API_KEY");
   if (!meteredCredentialApiKey) {
@@ -91,13 +126,20 @@ if (action === "voice-ice") {
 
   const meteredUrl = new URL("https://mafiawartlo.metered.live/api/v1/turn/credentials");
   meteredUrl.searchParams.set("apiKey", meteredCredentialApiKey);
-  const meteredRes = await fetch(meteredUrl.toString(), {
-    headers: { Accept: "application/json" },
-  });
+  let meteredRes: Response;
+  try {
+    meteredRes = await fetch(meteredUrl.toString(), {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(8000),
+    });
+  } catch {
+    return reply({ error: "TURN credentials temporarily unavailable" }, 502);
+  }
   if (!meteredRes.ok) {
     const meteredErrorText = await meteredRes.text();
     const safeMeteredErrorText = meteredErrorText
       .replaceAll(meteredCredentialApiKey, "[REDACTED]")
+      .replace(/apiKey=[^&\s]*/gi, "apiKey=[REDACTED]")
       .slice(0, 1000);
     console.error("Metered TURN credential request failed:", {
       status: meteredRes.status,
@@ -106,16 +148,52 @@ if (action === "voice-ice") {
     return reply({ error: "TURN credentials temporarily unavailable" }, 502);
   }
 
-  const iceServers = await meteredRes.json();
-  const hasTurn = Array.isArray(iceServers) && iceServers.some((server: any) => {
-    const urls = Array.isArray(server?.urls) ? server.urls : [server?.urls];
-    return urls.some((value: unknown) => typeof value === "string" && /^(turn|turns):/i.test(value));
-  });
-  if (!hasTurn) {
+  let rawServers: unknown;
+  try {
+    rawServers = await meteredRes.json();
+  } catch {
     return reply({ error: "Metered returned an invalid ICE server list" }, 502);
   }
 
-  return reply({ iceServers });
+  // Normalize to the contract expected by FriendlyVoiceManager:
+  // { iceServers: [{ urls: string[], username?: string, credential?: string }] }
+  // Secrets are never logged or echoed back in logs/errors.
+  const normalized: Array<{ urls: string[]; username?: string; credential?: string }> = [];
+  const rawList: unknown[] = Array.isArray(rawServers)
+    ? rawServers
+    : (rawServers && typeof rawServers === "object" && Array.isArray((rawServers as { iceServers?: unknown }).iceServers)
+      ? (rawServers as { iceServers: unknown[] }).iceServers : []);
+  for (const server of rawList) {
+    const rawUrls = Array.isArray(server?.urls) ? server.urls : [server?.urls];
+    const urls = rawUrls.filter((value: unknown): value is string =>
+      typeof value === "string" && /^(stun|turn|turns):/i.test(value));
+    if (urls.length === 0) continue;
+    const entry: { urls: string[]; username?: string; credential?: string } = { urls };
+    if (typeof server?.username === "string" && server.username
+        && !server.username.includes(meteredCredentialApiKey)) {
+      entry.username = server.username;
+    }
+    if (typeof server?.credential === "string" && server.credential
+        && !server.credential.includes(meteredCredentialApiKey)) {
+      entry.credential = server.credential;
+    }
+    normalized.push(entry);
+  }
+  if (!normalized.some((server) => server.urls.some((u) => /^(turn|turns):/i.test(u)))) {
+    return reply({ error: "Metered returned an invalid ICE server list" }, 502);
+  }
+
+  // No TTL is guessed. Only an explicit upstream Cache-Control max-age is
+  // forwarded (private), otherwise the client keeps its own refresh schedule.
+  const maxAge = meteredRes.headers.get("cache-control")?.match(/max-age=(\d+)/)?.[1];
+  if (maxAge) {
+    return new Response(JSON.stringify({ iceServers: normalized }), {
+      status: 200,
+      headers: { ...cors, "Content-Type": "application/json", "Cache-Control": `private, max-age=${maxAge}` },
+    });
+  }
+
+  return reply({ iceServers: normalized });
 }
 
 
