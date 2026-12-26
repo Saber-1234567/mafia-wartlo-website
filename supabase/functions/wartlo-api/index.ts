@@ -29,6 +29,19 @@ const cors = {
                                                     const db = createClient(SUPABASE_URL, SERVICE_KEY);
                                                         const token = req.headers.get("Authorization")?.replace(/^Bearer\s+/i, "");
 
+// One bounded deadline shared by every upstream call in a voice-ice request.
+// The client declares its socket read timeout minus safety margin, so this
+// function can never outlast the client's budget (no 7s vs 20s mismatch).
+const requestedVoiceBudget = Number(req.headers.get("x-wartlo-ice-timeout-ms"));
+const voiceBudgetMs = Number.isFinite(requestedVoiceBudget)
+  ? Math.max(6000, Math.min(18000, Math.round(requestedVoiceBudget)))
+  : 18000;
+const voiceDeadline = AbortSignal.timeout(voiceBudgetMs);
+const stageSignal = (stageMs: number) =>
+  typeof AbortSignal.any === "function"
+    ? AbortSignal.any([voiceDeadline, AbortSignal.timeout(stageMs)])
+    : voiceDeadline;
+
                                                             const url = new URL(req.url);
                                                                 const action = url.pathname.split("/").pop() === "wartlo-api"
                                                                   ? (await req.clone().json().catch(() => ({}))).action
@@ -48,7 +61,7 @@ const cors = {
                                                                                         authRes = await fetch(`${PB_URL}/api/collections/users/auth-refresh`, {
                                                                                           method: "POST",
                                                                                           headers: { Authorization: token },
-                                                                                          signal: AbortSignal.timeout(6000),
+                                                                                          signal: stageSignal(5000),
                                                                                         });
                                                                                       } catch {
                                                                                         return reply({ error: "Authentication service temporarily unavailable" }, 502);
@@ -96,7 +109,7 @@ if (action === "voice-ice") {
   try {
     memberRes = await fetch(memberUrl.toString(), {
       headers: { Authorization: freshToken },
-      signal: AbortSignal.timeout(6000),
+      signal: stageSignal(5000),
     });
   } catch {
     return reply({ error: "Room membership check temporarily unavailable" }, 502);
@@ -130,7 +143,7 @@ if (action === "voice-ice") {
   try {
     meteredRes = await fetch(meteredUrl.toString(), {
       headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(8000),
+      signal: stageSignal(8000),
     });
   } catch {
     return reply({ error: "TURN credentials temporarily unavailable" }, 502);
@@ -145,6 +158,12 @@ if (action === "voice-ice") {
       status: meteredRes.status,
       response: safeMeteredErrorText,
     });
+    // An rejected/expired Metered Credential API Key is a configuration
+    // problem, not a transient outage: report 503 so the client can tell
+    // the player the exact cause without exposing any secret.
+    if (meteredRes.status === 401 || meteredRes.status === 403) {
+      return reply({ error: "TURN credential key rejected" }, 503);
+    }
     return reply({ error: "TURN credentials temporarily unavailable" }, 502);
   }
 
