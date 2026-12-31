@@ -1,6 +1,5 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { handleVerifyMyketPurchase } from "./verify_myket_purchase.ts";
-import { runMyketLedgerSetup } from "./setup_myket_ledger.ts";
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
@@ -803,16 +802,6 @@ Deno.serve(async (req: Request) => {
 
     if (!PB_URL) {
       return reply({ error: "Server configuration missing" }, 500);
-    }
-
-    // TEMPORARY one-time ledger setup (removed after execution).
-    if (action === "myket_ledger_setup") {
-      const setup = await runMyketLedgerSetup(
-        PB_URL,
-        Deno.env.get("PB_SUPERUSER_EMAIL") || "",
-        Deno.env.get("PB_SUPERUSER_PASSWORD") || "",
-      );
-      return reply({ ok: setup.ok, detail: setup.detail }, setup.status);
     }
 
     const clientIp = getClientIp(req);
