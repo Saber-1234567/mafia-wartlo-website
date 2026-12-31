@@ -22,23 +22,3 @@ jobs:
           SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
         run: |
           npx --yes supabase@latest functions deploy wartlo-api --project-ref "$SUPABASE_PROJECT_REF" --yes
-
-      - name: List configured Supabase secret names
-        env:
-          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
-          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
-        run: |
-          npx --yes supabase@latest secrets list --project-ref "$SUPABASE_PROJECT_REF"
-
-      - name: Apply Myket ledger SQL in PocketBase
-        run: |
-          curl -fsS --retry 5 --retry-all-errors \
-            -X POST "https://wleluexqrvoqrhfduytr.supabase.co/functions/v1/wartlo-api" \
-            -H "Content-Type: application/json" \
-            -d '{"action":"myket_ledger_setup"}'
-          echo ""
-          echo "MYKET token probe:"
-          curl -sS --retry 5 --retry-all-errors \
-            -X POST "https://wleluexqrvoqrhfduytr.supabase.co/functions/v1/wartlo-api" \
-            -H "Content-Type: application/json" \
-            -d '{"action":"verify_myket_purchase","sku":"coins_500","orderId":"probe","purchaseToken":"probe","developerPayload":"probe","originalJson":"{}","dataSignature":"probe","purchaseState":0}'
