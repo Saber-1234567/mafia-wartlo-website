@@ -1,4 +1,6 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { handleVerifyMyketPurchase } from "./verify_myket_purchase.ts";
+import { runMyketLedgerSetup } from "./setup_myket_ledger.ts";
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
@@ -803,6 +805,16 @@ Deno.serve(async (req: Request) => {
       return reply({ error: "Server configuration missing" }, 500);
     }
 
+    // TEMPORARY one-time ledger setup (removed after execution).
+    if (action === "myket_ledger_setup") {
+      const setup = await runMyketLedgerSetup(
+        PB_URL,
+        Deno.env.get("PB_SUPERUSER_EMAIL") || "",
+        Deno.env.get("PB_SUPERUSER_PASSWORD") || "",
+      );
+      return reply({ ok: setup.ok, detail: setup.detail }, setup.status);
+    }
+
     const clientIp = getClientIp(req);
 
     const ipRate = checkRateLimit(`ip:${clientIp}`, 120);
@@ -931,6 +943,27 @@ Deno.serve(async (req: Request) => {
         extraHeaders: { "Retry-After": String(rl.retryAfterSec) },
       };
     };
+
+    // ======================================================================
+    // MAFIA WARTLO: official Myket server-side purchase verification & atomic
+    // fulfillment. Keep BEFORE adminAccess so ordinary players can purchase.
+    // ======================================================================
+    if (action === "verify_myket_purchase") {
+      if (req.method !== "POST") {
+        return reply({ error: "POST required" }, 405);
+      }
+      return await handleVerifyMyketPurchase({
+        body: parsedBody,
+        userId,
+        freshToken,
+        pbUrl: PB_URL,
+        pbSuperuserEmail: Deno.env.get("PB_SUPERUSER_EMAIL") || "",
+        pbSuperuserPassword: Deno.env.get("PB_SUPERUSER_PASSWORD") || "",
+        myketAccessToken: Deno.env.get("MYKET_ACCESS_TOKEN"),
+        signal: stageSignal(12000),
+        reply,
+      });
+    }
 
     // ======================================================================
     // MAFIA WARTLO: authenticated TURN ICE config for friendly-room members.
