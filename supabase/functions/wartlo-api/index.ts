@@ -1,470 +1,2066 @@
-
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Headers": "authorization, content-type",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      };
+  "Access-Control-Allow-Headers": "authorization, content-type, x-wartlo-ice-timeout-ms",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+};
 
-      const reply = (data: unknown, status = 200) =>
-        new Response(JSON.stringify(data), {
-            status,
-                headers: { ...cors, "Content-Type": "application/json" },
-                  });
+const reply = (data: unknown, status = 200, extraHeaders: Record<string, string> = {}) =>
+  new Response(JSON.stringify(data), {
+    status,
+    headers: { ...cors, "Content-Type": "application/json", ...extraHeaders },
+  });
 
-                  Deno.serve(async (req) => {
-                    if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
+// ============================================================================
+// Server-authoritative economy, ownership and security layer.
+// Clients NEVER choose prices, balances, target userIds or ownership lists.
+// ============================================================================
 
-                      try {
-                          const PB_URL = Deno.env.get("PB_URL");
-                              const SUPABASE_URL = Deno.env.get("SUPABASE_URL");
-                                  const secretKeys = JSON.parse(Deno.env.get("SUPABASE_SECRET_KEYS") || "{}");
-                                  const SERVICE_KEY = secretKeys["default"];
+type RateBucket = { count: number; resetAt: number };
+type JsonRecord = Record<string, unknown>;
 
-                                      if (!PB_URL || !SUPABASE_URL || !SERVICE_KEY) {
-                                            return reply({ error: "Server configuration missing" }, 500);
-                                                }
+const MAX_BODY_BYTES = 16 * 1024; // 16 KiB hard cap on request bodies
+const NAME_CHANGE_COST = 300; // coins (matches Profile UI "۳۰۰ سکه")
+const STARTER_COINS = 1000;
+const DEFAULT_FREE_AVATARS = ["avatar_01", "avatar_02"];
 
-                                                    const db = createClient(SUPABASE_URL, SERVICE_KEY);
-                                                        const token = req.headers.get("Authorization")?.replace(/^Bearer\s+/i, "");
+const AVATAR_PRICES: Record<string, number> = {
+  avatar_01: 0,
+  avatar_02: 0,
+  avatar_03: 50,
+  avatar_04: 100,
+  avatar_05: 150,
+  avatar_06: 300,
+  avatar_07: 180,
+  avatar_08: 120,
+  avatar_09: 140,
+  avatar_10: 150,
+  avatar_11: 180,
+  avatar_12: 200,
+  avatar_13: 220,
+  avatar_14: 250,
+  avatar_15: 270,
+  avatar_16: 280,
+};
+const FRAME_PRICES: Record<string, number> = {};
+for (let i = 1; i <= 8; i++) {
+  FRAME_PRICES[`frame_${String(i).padStart(2, "0")}`] = 800;
+}
+const CROWN_PRICES: Record<string, number> = {};
+for (let i = 1; i <= 6; i++) {
+  CROWN_PRICES[`crown_${String(i).padStart(2, "0")}`] = 1200;
+}
+const SHOP_CATALOG: Record<string, Record<string, number>> = {
+  avatar: AVATAR_PRICES,
+  frame: FRAME_PRICES,
+  crown: CROWN_PRICES,
+};
+const PURCHASED_FIELD_MAP: Record<string, string> = {
+  avatar: "purchasedAvatars",
+  frame: "purchasedFrames",
+  crown: "purchasedCrowns",
+};
 
-// One bounded deadline shared by every upstream call in a voice-ice request.
-// The client declares its socket read timeout minus safety margin, so this
-// function can never outlast the client's budget (no 7s vs 20s mismatch).
-const requestedVoiceBudget = Number(req.headers.get("x-wartlo-ice-timeout-ms"));
-const voiceBudgetMs = Number.isFinite(requestedVoiceBudget)
-  ? Math.max(6000, Math.min(18000, Math.round(requestedVoiceBudget)))
-  : 18000;
-const voiceDeadline = AbortSignal.timeout(voiceBudgetMs);
-const stageSignal = (stageMs: number) =>
-  typeof AbortSignal.any === "function"
-    ? AbortSignal.any([voiceDeadline, AbortSignal.timeout(stageMs)])
-    : voiceDeadline;
+const SECURITY_KEY_NAMES = [
+  "price", "gemPrice", "gems", "coins", "xp", "level", "cups",
+  "purchasedAvatars", "purchasedFrames", "purchasedCrowns",
+  "isAdmin", "isOwner", "accessLevel", "role",
+];
 
-                                                            const url = new URL(req.url);
-                                                                const action = url.pathname.split("/").pop() === "wartlo-api"
-                                                                  ? (await req.clone().json().catch(() => ({}))).action
-                                                                    : url.pathname.split("/").pop();
-
-                                                                    if (action === "health") {
-                                                                          return reply({ status: "ok", service: "MAFIA WARTLO" });
-                                                                              }
-
-                                                                                  if (!token) return reply({ error: "Unauthorized" }, 401);
-
-                                                                                      // Verify the user's PocketBase session. A PocketBase
-                                                                                      // auth-refresh returns a fresh token; use it for downstream
-                                                                                      // PocketBase calls made with this user's own rights.
-                                                                                      let authRes: Response;
-                                                                                      try {
-                                                                                        authRes = await fetch(`${PB_URL}/api/collections/users/auth-refresh`, {
-                                                                                          method: "POST",
-                                                                                          headers: { Authorization: token },
-                                                                                          signal: stageSignal(5000),
-                                                                                        });
-                                                                                      } catch {
-                                                                                        return reply({ error: "Authentication service temporarily unavailable" }, 502);
-                                                                                      }
-                                                                                      if (authRes.status === 401 || authRes.status === 403) {
-                                                                                        return reply({ error: "Invalid session" }, 401);
-                                                                                      }
-                                                                                      if (!authRes.ok) {
-                                                                                        console.error("PocketBase auth-refresh failed:", authRes.status);
-                                                                                        return reply({ error: "Authentication service temporarily unavailable" }, 502);
-                                                                                      }
-                                                                                      let authData: { record?: { id?: string }; token?: string };
-                                                                                      try {
-                                                                                        authData = await authRes.json();
-                                                                                      } catch {
-                                                                                        return reply({ error: "Authentication service returned invalid data" }, 502);
-                                                                                      }
-                                                                                      const userId = authData?.record?.id;
-                                                                                      const freshToken: string = typeof authData.token === "string" && authData.token
-                                                                                        ? authData.token : token;
-
-                                                                                      if (!userId) return reply({ error: "User not found" }, 401);
-
-// MAFIA WARTLO: authenticated TURN ICE configuration for friendly-room members.
-// Keep this branch BEFORE the adminAccess check so ordinary players can use voice.
-if (action === "voice-ice") {
-  if (req.method !== "POST") {
-    return reply({ error: "POST required" }, 405);
-  }
-
-  const voiceBody = await req.clone().json().catch(() => ({}));
-  const sessionId = String(voiceBody.sessionId || "").trim();
-  if (!sessionId || sessionId.length > 128) {
-    return reply({ error: "Valid sessionId required" }, 400);
-  }
-
-  // Membership is checked strictly for the authenticated user in this
-  // sessionId, using the fresh token returned by auth-refresh. No public
-  // or elevated credential is used and PocketBase rules are not widened.
-  const memberUrl = new URL(`${PB_URL}/api/collections/friendlyGamePlayers/records`);
-  memberUrl.searchParams.set("filter", `userId="${userId}" && sessionId="${sessionId.replace(/\\/g, "\\\\").replace(/"/g, "\\\"")}"`);
-  memberUrl.searchParams.set("perPage", "1");
-
-  let memberRes: Response;
-  try {
-    memberRes = await fetch(memberUrl.toString(), {
-      headers: { Authorization: freshToken },
-      signal: stageSignal(5000),
-    });
-  } catch {
-    return reply({ error: "Room membership check temporarily unavailable" }, 502);
-  }
-  if (memberRes.status === 401 || memberRes.status === 403) {
-    return reply({ error: "Room membership check denied" }, 403);
-  }
-  if (!memberRes.ok) {
-    console.error("Friendly room membership check failed:", memberRes.status);
-    return reply({ error: "Room membership check failed" }, 502);
-  }
-
-  let memberData: { items?: unknown[] };
-  try {
-    memberData = await memberRes.json();
-  } catch {
-    return reply({ error: "Room membership check failed" }, 502);
-  }
-  if (!Array.isArray(memberData?.items) || memberData.items.length === 0) {
-    return reply({ error: "You are not a member of this friendly room" }, 403);
-  }
-  // This is the API key of the specific Metered TURN credential, NOT the account Secret Key.
-  const meteredCredentialApiKey = Deno.env.get("METERED_CREDENTIAL_API_KEY");
-  if (!meteredCredentialApiKey) {
-    return reply({ error: "TURN service is not configured" }, 503);
-  }
-
-  const meteredUrl = new URL("https://mafiawartlo.metered.live/api/v1/turn/credentials");
-  meteredUrl.searchParams.set("apiKey", meteredCredentialApiKey);
-  let meteredRes: Response;
-  try {
-    meteredRes = await fetch(meteredUrl.toString(), {
-      headers: { Accept: "application/json" },
-      signal: stageSignal(8000),
-    });
-  } catch {
-    return reply({ error: "TURN credentials temporarily unavailable" }, 502);
-  }
-  if (!meteredRes.ok) {
-    const meteredErrorText = await meteredRes.text();
-    const safeMeteredErrorText = meteredErrorText
-      .replaceAll(meteredCredentialApiKey, "[REDACTED]")
-      .replace(/apiKey=[^&\s]*/gi, "apiKey=[REDACTED]")
-      .slice(0, 1000);
-    console.error("Metered TURN credential request failed:", {
-      status: meteredRes.status,
-      response: safeMeteredErrorText,
-    });
-    // An rejected/expired Metered Credential API Key is a configuration
-    // problem, not a transient outage: report 503 so the client can tell
-    // the player the exact cause without exposing any secret.
-    if (meteredRes.status === 401 || meteredRes.status === 403) {
-      return reply({ error: "TURN credential key rejected" }, 503);
-    }
-    return reply({ error: "TURN credentials temporarily unavailable" }, 502);
-  }
-
-  let rawServers: unknown;
-  try {
-    rawServers = await meteredRes.json();
-  } catch {
-    return reply({ error: "Metered returned an invalid ICE server list" }, 502);
-  }
-
-  // Normalize to the contract expected by FriendlyVoiceManager:
-  // { iceServers: [{ urls: string[], username?: string, credential?: string }] }
-  // Secrets are never logged or echoed back in logs/errors.
-  const normalized: Array<{ urls: string[]; username?: string; credential?: string }> = [];
-  const rawList: unknown[] = Array.isArray(rawServers)
-    ? rawServers
-    : (rawServers && typeof rawServers === "object" && Array.isArray((rawServers as { iceServers?: unknown }).iceServers)
-      ? (rawServers as { iceServers: unknown[] }).iceServers : []);
-  for (const server of rawList) {
-    const rawUrls = Array.isArray(server?.urls) ? server.urls : [server?.urls];
-    const urls = rawUrls.filter((value: unknown): value is string =>
-      typeof value === "string" && /^(stun|turn|turns):/i.test(value));
-    if (urls.length === 0) continue;
-    const entry: { urls: string[]; username?: string; credential?: string } = { urls };
-    if (typeof server?.username === "string" && server.username
-        && !server.username.includes(meteredCredentialApiKey)) {
-      entry.username = server.username;
-    }
-    if (typeof server?.credential === "string" && server.credential
-        && !server.credential.includes(meteredCredentialApiKey)) {
-      entry.credential = server.credential;
-    }
-    normalized.push(entry);
-  }
-  if (!normalized.some((server) => server.urls.some((u) => /^(turn|turns):/i.test(u)))) {
-    return reply({ error: "Metered returned an invalid ICE server list" }, 502);
-  }
-
-  // No TTL is guessed. Only an explicit upstream Cache-Control max-age is
-  // forwarded (private), otherwise the client keeps its own refresh schedule.
-  const maxAge = meteredRes.headers.get("cache-control")?.match(/max-age=(\d+)/)?.[1];
-  if (maxAge) {
-    return new Response(JSON.stringify({ iceServers: normalized }), {
-      status: 200,
-      headers: { ...cors, "Content-Type": "application/json", "Cache-Control": `private, max-age=${maxAge}` },
-    });
-  }
-
-  return reply({ iceServers: normalized });
+function findPrivilegedBodyKeys(body: JsonRecord): string[] {
+  return SECURITY_KEY_NAMES.filter((k) => Object.prototype.hasOwnProperty.call(body, k));
 }
 
+// --- Rate limiting (per-isolate sliding/fixed windows with stale cleanup) ----
+const rateBuckets = new Map<string, RateBucket>();
+function checkRateLimit(
+  key: string,
+  limit: number,
+  windowMs = 60_000
+): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  if (rateBuckets.size > 10_000) {
+    for (const [k, bucket] of rateBuckets) {
+      if (bucket.resetAt <= now) rateBuckets.delete(k);
+    }
+    if (rateBuckets.size > 20_000) rateBuckets.clear();
+  }
+  const existing = rateBuckets.get(key);
+  if (!existing || existing.resetAt <= now) {
+    rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+    return { allowed: true, retryAfterSec: 0 };
+  }
+  existing.count += 1;
+  const retryAfterSec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+  if (existing.count > limit) {
+    return { allowed: false, retryAfterSec };
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
 
-                                                                                                                              // Verify staff access in PocketBase.
-                                                                                                                                  const filter = encodeURIComponent(`userId="${userId}" && active=true`);
-                                                                                                                                      const staffRes = await fetch(
-                                                                                                                                            `${PB_URL}/api/collections/adminAccess/records?filter=${filter}&perPage=1`,
-                                                                                                                                                  { headers: { Authorization: token } },
-                                                                                                                                                      );
+// Per-user promise-chain mutex serializes economy check-and-write in isolate.
+const userLocks = new Map<string, Promise<void>>();
+function withUserLock<T>(userId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = userLocks.get(userId) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  const settled = run.then(() => undefined, () => undefined);
+  userLocks.set(userId, settled);
+  settled.then(() => {
+    if (userLocks.get(userId) === settled) userLocks.delete(userId);
+  });
+  return run;
+}
 
-                                                                                                                                                          if (!staffRes.ok) return reply({ error: "Staff access check failed" }, 403);
+// Explicit client requestId idempotency cache (TTL 2 minutes).
+const idempotencyCache = new Map<string, { at: number; result: unknown }>();
+function getIdempotent(key: string): unknown | undefined {
+  if (!key) return undefined;
+  const entry = idempotencyCache.get(key);
+  if (!entry) return undefined;
+  if (Date.now() - entry.at > 120_000) {
+    idempotencyCache.delete(key);
+    return undefined;
+  }
+  return entry.result;
+}
+function putIdempotent(key: string, result: unknown): void {
+  if (!key) return;
+  if (idempotencyCache.size > 5_000) {
+    const now = Date.now();
+    for (const [k, entry] of idempotencyCache) {
+      if (now - entry.at > 120_000) idempotencyCache.delete(k);
+    }
+  }
+  idempotencyCache.set(key, { at: Date.now(), result });
+}
 
-                                                                                                                                                              const staffData = await staffRes.json();
-                                                                                                                                                                  const staff = staffData.items?.[0];
+function getClientIp(req: Request): string {
+  const raw = req.headers.get("cf-connecting-ip")
+    || (req.headers.get("x-forwarded-for") || "").split(",")[0]
+    || req.headers.get("x-real-ip")
+    || "unknown";
+  return String(raw).trim().slice(0, 64) || "unknown";
+}
 
-                                                                                                                                                                      if (!staff || !["owner", "admin"].includes(staff.accessLevel)) {
-                                                                                                                                                                            return reply({ error: "Permission denied" }, 403);
-                                                                                                                                                                                }
+function escapePbFilter(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
 
-                                                                                                                                                                                    const body = req.method === "POST" ? await req.json() : {};
-                                                                                                                                                                                        const playerCode = String(body.playerCode || "").trim();
-                                                                                                                                                                                            const reason = String(body.reason || "").trim();
-                                                                                                                                                                                                const isOwner = staff.accessLevel === "owner";
-                                                                                                                                                                                                const managerId = userId;
+function isPlainObject(v: unknown): v is JsonRecord {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
 
-                                                                                                                                                                                                // Search player securely.
-                                                                                                                                                                                                if (action === "search") {
-                                                                                                                                                                                                  if (!/^WRT-[A-Z0-9]{8}$/.test(playerCode)) {
-                                                                                                                                                                                                      return reply({ error: "Invalid player code" }, 400);
-                                                                                                                                                                                                        }
+function toSafeInt(v: unknown, fallback = 0): number {
+  const n = typeof v === "number" ? v : Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  const i = Math.floor(n);
+  return Number.isSafeInteger(i) ? i : fallback;
+}
 
-                                                                                                                                                                                                          const PB_EMAIL = Deno.env.get("PB_SUPERUSER_EMAIL");
-                                                                                                                                                                                                            const PB_PASSWORD = Deno.env.get("PB_SUPERUSER_PASSWORD");
+function normalizeIdList(raw: unknown): string[] {
+  const out: string[] = [];
+  const push = (v: unknown) => {
+    if (typeof v !== "string") return;
+    const s = v.trim();
+    if (!s || s.length > 64) return;
+    if (!/^[A-Za-z0-9_\-]+$/.test(s)) return;
+    if (!out.includes(s)) out.push(s);
+  };
+  const visit = (val: unknown, depth: number) => {
+    if (depth > 4) return;
+    if (Array.isArray(val)) {
+      for (const item of val.slice(0, 500)) {
+        if (typeof item === "string") push(item);
+      }
+      return;
+    }
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      if (!trimmed) return;
+      if (trimmed.startsWith("[")) {
+        try {
+          visit(JSON.parse(trimmed), depth + 1);
+          return;
+        } catch {
+          return;
+        }
+      }
+      if (trimmed.startsWith('"')) {
+        try {
+          visit(JSON.parse(trimmed), depth + 1);
+          return;
+        } catch { /* fall through to single id */ }
+      }
+      push(trimmed);
+    }
+  };
+  visit(raw, 0);
+  return out;
+}
 
-                                                                                                                                                                                                              if (!PB_EMAIL || !PB_PASSWORD) {
-                                                                                                                                                                                                                  return reply({ error: "PocketBase credentials missing" }, 500);
-                                                                                                                                                                                                                    }
+function avatarsWithDefaults(raw: unknown): string[] {
+  const list = normalizeIdList(raw);
+  for (const freeId of DEFAULT_FREE_AVATARS) {
+    if (!list.includes(freeId)) list.push(freeId);
+  }
+  return list;
+}
 
-                                                                                                                                                                                                                      const loginRes = await fetch(
-                                                                                                                                                                                                                          `${PB_URL}/api/collections/_superusers/auth-with-password`,
-                                                                                                                                                                                                                              {
-                                                                                                                                                                                                                                    method: "POST",
-                                                                                                                                                                                                                                          headers: { "Content-Type": "application/json" },
-                                                                                                                                                                                                                                                body: JSON.stringify({
-                                                                                                                                                                                                                                                        identity: PB_EMAIL,
-                                                                                                                                                                                                                                                                password: PB_PASSWORD,
-                                                                                                                                                                                                                                                                      }),
-                                                                                                                                                                                                                                                                          }
-                                                                                                                                                                                                                                                                            );
+function sanitizeLogDetail(input: unknown): JsonRecord {
+  const SENSITIVE = /pass|token|secret|authorization|cookie|password/i;
+  const clean = (v: unknown, depth: number): unknown => {
+    if (depth > 5) return "[max-depth]";
+    if (v === null || typeof v === "boolean" || typeof v === "number") return v;
+    if (typeof v === "string") return v.slice(0, 500);
+    if (Array.isArray(v)) return v.slice(0, 30).map((x) => clean(x, depth + 1));
+    if (isPlainObject(v)) {
+      const o: JsonRecord = {};
+      for (const [k, val] of Object.entries(v).slice(0, 40)) {
+        o[k.slice(0, 64)] = SENSITIVE.test(k) ? "[REDACTED]" : clean(val, depth + 1);
+      }
+      return o;
+    }
+    return String(v).slice(0, 200);
+  };
+  const result = clean(input ?? {}, 0);
+  const obj = isPlainObject(result) ? result : { value: result };
+  try {
+    const s = JSON.stringify(obj);
+    if (s.length > 16_000) {
+      return { truncated: true, preview: s.slice(0, 15_000) };
+    }
+  } catch {
+    return { unserializable: true };
+  }
+  return obj;
+}
 
-                                                                                                                                                                                                                                                                              if (!loginRes.ok) {
-                                                                                                                                                                                                                                                                                  return reply({ error: "PocketBase authentication failed" }, 502);
-                                                                                                                                                                                                                                                                                    }
+// --- PocketBase superuser token management (cached, single-flight, retry) ----
+let cachedAdminToken = "";
+let adminTokenExpiresAt = 0;
+let adminTokenInFlight: Promise<string> | null = null;
 
-                                                                                                                                                                                                                                                                                      const loginData = await loginRes.json();
+async function getPbAdminToken(pbUrl: string, forceRefresh = false): Promise<string> {
+  const now = Date.now();
+  if (!forceRefresh && cachedAdminToken && adminTokenExpiresAt > now + 30_000) {
+    return cachedAdminToken;
+  }
+  if (adminTokenInFlight) return adminTokenInFlight;
 
-                                                                                                                                                                                                                                                                                        if (!loginData.token) {
-                                                                                                                                                                                                                                                                                            return reply({ error: "PocketBase token missing" }, 502);
-                                                                                                                                                                                                                                                                                              }
+  adminTokenInFlight = (async () => {
+    const email = Deno.env.get("PB_SUPERUSER_EMAIL");
+    const password = Deno.env.get("PB_SUPERUSER_PASSWORD");
+    if (!email || !password) {
+      throw new Error("PocketBase superuser credentials are not configured");
+    }
+    const res = await fetch(`${pbUrl}/api/collections/_superusers/auth-with-password`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ identity: email, password }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) {
+      await res.text().catch(() => "");
+      throw new Error(`PocketBase superuser auth failed (${res.status})`);
+    }
+    const data = await res.json();
+    if (!data || typeof data.token !== "string" || !data.token) {
+      throw new Error("PocketBase superuser token missing");
+    }
+    cachedAdminToken = data.token;
+    let expMs = Date.now() + 10 * 60_000;
+    try {
+      const part = data.token.split(".")[1];
+      const b64 = part.replace(/-/g, "+").replace(/_/g, "/");
+      const payload = JSON.parse(atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4)));
+      if (typeof payload.exp === "number") expMs = payload.exp * 1000;
+    } catch { /* keep default 10m */ }
+    adminTokenExpiresAt = expMs;
+    return cachedAdminToken;
+  })().finally(() => {
+    adminTokenInFlight = null;
+  });
 
-                                                                                                                                                                                                                                                                                                const searchUrl = new URL(
-                                                                                                                                                                                                                                                                                                    `${PB_URL}/api/collections/players/records`
-                                                                                                                                                                                                                                                                                                      );
+  return adminTokenInFlight;
+}
 
-                                                                                                                                                                                                                                                                                                        searchUrl.searchParams.set("filter", `playerId="${playerCode}"`);
-                                                                                                                                                                                                                                                                                                          searchUrl.searchParams.set("perPage", "1");
+async function pbAdminRequest(
+  pbUrl: string,
+  path: string,
+  init: { method?: string; body?: string } = {},
+  allowRetry = true
+): Promise<Response> {
+  const adminToken = await getPbAdminToken(pbUrl);
+  const res = await fetch(`${pbUrl}${path}`, {
+    method: init.method || "GET",
+    headers: {
+      Authorization: adminToken,
+      ...(init.body !== undefined ? { "Content-Type": "application/json" } : {}),
+    },
+    body: init.body,
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (res.status === 401 && allowRetry) {
+    await res.text().catch(() => "");
+    cachedAdminToken = "";
+    adminTokenExpiresAt = 0;
+    return pbAdminRequest(pbUrl, path, init, false);
+  }
+  return res;
+}
 
-                                                                                                                                                                                                                                                                                                            const playerRes = await fetch(searchUrl.toString(), {
-                                                                                                                                                                                                                                                                                                                headers: { Authorization: loginData.token },
-                                                                                                                                                                                                                                                                                                                  });
+// --- securityLogs collection (all API rules null = superuser-only) ----------
+let securityLogsReadyUntil = 0;
+let securityLogsNextAttemptAt = 0;
 
-                                                                                                                                                                                                                                                                                                                    if (!playerRes.ok) {
-                                                                                                                                                                                                                                                                                                                        return reply({ error: "Player search failed" }, 502);
-                                                                                                                                                                                                                                                                                                                          }
+function securityLogsCollectionDefinition() {
+  return {
+    name: "securityLogs",
+    type: "base",
+    listRule: null,
+    viewRule: null,
+    createRule: null,
+    updateRule: null,
+    deleteRule: null,
+    fields: [
+      { id: "custom_eventType", name: "eventType", type: "text", required: true, max: 64, min: 0, pattern: "", help: "", hidden: false, presentable: false, system: false },
+      { id: "custom_severity", name: "severity", type: "text", required: false, max: 20, min: 0, pattern: "", help: "", hidden: false, presentable: false, system: false },
+      { id: "custom_userId", name: "userId", type: "text", required: false, max: 64, min: 0, pattern: "", help: "", hidden: false, presentable: false, system: false },
+      { id: "custom_ip", name: "ip", type: "text", required: false, max: 64, min: 0, pattern: "", help: "", hidden: false, presentable: false, system: false },
+      { id: "custom_action", name: "action", type: "text", required: false, max: 64, min: 0, pattern: "", help: "", hidden: false, presentable: false, system: false },
+      { id: "custom_detail", name: "detail", type: "json", required: false, maxSize: 200_000, help: "", hidden: false, presentable: false, system: false },
+      { id: "custom_created", name: "created", type: "autodate", required: false, onCreate: true, onUpdate: false, help: "", hidden: false, presentable: false, system: false },
+      { id: "custom_updated", name: "updated", type: "autodate", required: false, onCreate: true, onUpdate: true, help: "", hidden: false, presentable: false, system: false },
+    ],
+  };
+}
 
-                                                                                                                                                                                                                                                                                                                            const playerData = await playerRes.json();
-                                                                                                                                                                                                                                                                                                                              const player = playerData.items?.[0];
+async function ensureSecurityLogsCollection(pbUrl: string, force = false): Promise<void> {
+  const now = Date.now();
+  if (!force && (now < securityLogsReadyUntil || now < securityLogsNextAttemptAt)) return;
+  try {
+    const existing = await pbAdminRequest(pbUrl, "/api/collections/securityLogs");
+    if (existing.ok) {
+      await existing.text().catch(() => "");
+      securityLogsReadyUntil = Date.now() + 30 * 60_000;
+      securityLogsNextAttemptAt = 0;
+      return;
+    }
+    await existing.text().catch(() => "");
+    const createRes = await pbAdminRequest(pbUrl, "/api/collections", {
+      method: "POST",
+      body: JSON.stringify(securityLogsCollectionDefinition()),
+    });
+    if (createRes.ok || createRes.status === 400) {
+      await createRes.text().catch(() => "");
+      securityLogsReadyUntil = Date.now() + 30 * 60_000;
+      securityLogsNextAttemptAt = 0;
+      return;
+    }
+    await createRes.text().catch(() => "");
+    securityLogsNextAttemptAt = Date.now() + 60_000;
+  } catch (err) {
+    securityLogsNextAttemptAt = Date.now() + 60_000;
+    console.error("ensureSecurityLogsCollection failed:", (err as Error)?.message);
+  }
+}
 
-                                                                                                                                                                                                                                                                                                                                if (!player) {
-                                                                                                                                                                                                                                                                                                                                    return reply(
-                                                                                                                                                                                                                                                                                                                                          { found: false, message: "Player not found" },
-                                                                                                                                                                                                                                                                                                                                                404
-                                                                                                                                                                                                                                                                                                                                                    );
-                                                                                                                                                                                                                                                                                                                                                      }
+async function logSecurityEvent(
+  pbUrl: string,
+  evt: {
+    eventType: string;
+    severity: "info" | "low" | "medium" | "high" | "critical";
+    userId?: string;
+    action?: string;
+    ip?: string;
+    detail?: unknown;
+  }
+): Promise<void> {
+  try {
+    await ensureSecurityLogsCollection(pbUrl);
+    const res = await pbAdminRequest(pbUrl, "/api/collections/securityLogs/records", {
+      method: "POST",
+      body: JSON.stringify({
+        eventType: String(evt.eventType || "unknown").slice(0, 64),
+        severity: String(evt.severity || "info").slice(0, 20),
+        userId: String(evt.userId || "").slice(0, 64),
+        action: String(evt.action || "").slice(0, 64),
+        ip: String(evt.ip || "").slice(0, 64),
+        detail: sanitizeLogDetail(evt.detail),
+      }),
+    });
+    await res.text().catch(() => "");
+  } catch (err) {
+    // Logging must never break or leak into the caller response.
+    console.error("logSecurityEvent failed:", (err as Error)?.message);
+  }
+}
 
-                                                                                                                                                                                                                                                                                                                                                        return reply({
-                                                                                                                                                                                                                                                                                                                                                            found: true,
-                                                                                                                                                                                                                                                                                                                                                                player: {
-                                                                                                                                                                                                                                                                                                                                                                      playerId: player.playerId,
-                                                                                                                                                                                                                                                                                                                                                                            name: player.name || player.username || "بدون نام",
-                                                                                                                                                                                                                                                                                                                                                                                },
-                                                                                                                                                                                                                                                                                                                                                                                  });
-                                                                                                                                                                                                                                                                                                                                                                                  }
+// --- Staff lookup (server-side via superuser; never trust client roles) -----
+type StaffAccess = { isStaff: boolean; isOwner: boolean; accessLevel: string };
 
-                                                                                                                                                                                                                                                                                                                                                                                  if (action === "status") {
-                                                                                                                                                                                                              if (!playerCode) return reply({ error: "playerCode required" }, 400);
+async function getStaffAccess(pbUrl: string, userId: string): Promise<StaffAccess> {
+  try {
+    const filter = `userId="${escapePbFilter(userId)}" && active=true`;
+    const res = await pbAdminRequest(
+      pbUrl,
+      `/api/collections/adminAccess/records?filter=${encodeURIComponent(filter)}&perPage=1`
+    );
+    if (!res.ok) {
+      await res.text().catch(() => "");
+      return { isStaff: false, isOwner: false, accessLevel: "" };
+    }
+    const data = await res.json().catch(() => ({}));
+    const row = Array.isArray(data?.items) ? data.items[0] : null;
+    const level = row && typeof row.accessLevel === "string" ? row.accessLevel : "";
+    const isStaff = level === "owner" || level === "admin";
+    return { isStaff, isOwner: level === "owner", accessLevel: level };
+  } catch {
+    return { isStaff: false, isOwner: false, accessLevel: "" };
+  }
+}
 
-                                                                                                                                                                                                                    const now = new Date().toISOString();
-                                                                                                                                                                                                                          await db.from("bans")
-                                                                                                                                                                                                                                  .update({ active: false })
-                                                                                                                                                                                                                                          .eq("player_code", playerCode)
-                                                                                                                                                                                                                                                  .eq("active", true)
-                                                                                                                                                                                                                                                          .eq("permanent", false)
-                                                                                                                                                                                                                                                                  .lt("expires_at", Date.now());
+// --- Players shop schema awareness (json vs legacy text fields) -------------
+let playersSchemaCheckedAt = 0;
+let playersFieldTypes: Record<string, string> = {};
+let playersUsesLegacySchemaKey = false;
 
-                                                                                                                                                                                                                                                                        const { data: bans, error } = await db.from("bans")
-                                                                                                                                                                                                                                                                                .select("*")
-                                                                                                                                                                                                                                                                                        .eq("player_code", playerCode)
-                                                                                                                                                                                                                                                                                                .eq("active", true)
-                                                                                                                                                                                                                                                                                                        .order("banned_at", { ascending: false })
-                                                                                                                                                                                                                                                                                                                .limit(1);
+function indexCollectionFields(col: JsonRecord): { types: Record<string, string>; fields: JsonRecord[] } {
+  const fields: JsonRecord[] = Array.isArray(col?.fields)
+    ? (col.fields as JsonRecord[])
+    : (Array.isArray(col?.schema) ? (col.schema as JsonRecord[]) : []);
+  playersUsesLegacySchemaKey = !Array.isArray(col?.fields) && Array.isArray(col?.schema);
+  const types: Record<string, string> = {};
+  for (const f of fields) {
+    if (f && typeof f.name === "string") types[f.name] = String(f.type || "");
+  }
+  return { types, fields };
+}
 
-                                                                                                                                                                                                                                                                                                                      if (error) throw error;
+async function ensurePlayersShopFields(
+  pbUrl: string,
+  force = false
+): Promise<Record<string, string>> {
+  if (!force && Date.now() - playersSchemaCheckedAt < 10 * 60_000) {
+    return playersFieldTypes;
+  }
+  try {
+    const res = await pbAdminRequest(pbUrl, "/api/collections/players");
+    if (!res.ok) {
+      await res.text().catch(() => "");
+      return playersFieldTypes;
+    }
+    const col = await res.json();
+    if (!isPlainObject(col)) return playersFieldTypes;
+    const { types, fields } = indexCollectionFields(col);
+    playersFieldTypes = types;
 
-                                                                                                                                                                                                                                                                                                                            const { data: blocks, error: blockError } = await db.from("account_blocks")
-                                                                                                                                                                                                                                                                                                                                    .select("*")
-                                                                                                                                                                                                                                                                                                                                            .eq("player_code", playerCode)
-                                                                                                                                                                                                                                                                                                                                                    .eq("active", true)
-                                                                                                                                                                                                                                                                                                                                                            .limit(1);
+    const wanted: JsonRecord[] = [];
+    for (const name of ["purchasedAvatars", "purchasedFrames", "purchasedCrowns"]) {
+      if (!(name in types)) {
+        wanted.push({
+          id: `custom_${name}`, name, type: "json", required: false,
+          maxSize: 2_000_000, help: "", hidden: false, presentable: false, system: false,
+        });
+      }
+    }
+    for (const name of ["avatarId", "frameId", "crownId"]) {
+      if (!(name in types)) {
+        wanted.push({
+          id: `custom_${name}`, name, type: "text", required: false,
+          max: 100, min: 0, pattern: "", help: "", hidden: false,
+          presentable: false, system: false,
+        });
+      }
+    }
+    if (wanted.length > 0 && typeof col.id === "string" && col.id) {
+      // Always append to the FULL existing field list (never drop fields).
+      const fullFields = [...fields, ...wanted];
+      const bodyKey = playersUsesLegacySchemaKey ? "schema" : "fields";
+      const patchRes = await pbAdminRequest(pbUrl, `/api/collections/${col.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ [bodyKey]: fullFields }),
+      });
+      const patchText = await patchRes.text().catch(() => "");
+      if (patchRes.ok) {
+        try {
+          const updatedCol = JSON.parse(patchText);
+          playersFieldTypes = indexCollectionFields(updatedCol).types;
+        } catch {
+          for (const w of wanted) playersFieldTypes[String(w.name)] = String(w.type);
+        }
+      }
+    }
+    playersSchemaCheckedAt = Date.now();
+  } catch (err) {
+    console.error("ensurePlayersShopFields failed:", (err as Error)?.message);
+  }
+  return playersFieldTypes;
+}
 
-                                                                                                                                                                                                                                                                                                                                                                  if (blockError) throw blockError;
+/**
+ * PocketBase silently coerces a raw array into "" (HTTP 200!) when a field is
+ * text-typed. So for legacy text columns we stringify upfront, and for every
+ * write we verify the returned record actually contains what we wrote before
+ * reporting success to the client.
+ */
+function writeStateConsistent(sent: JsonRecord, data: JsonRecord): boolean {
+  for (const [k, v] of Object.entries(sent)) {
+    if (k.startsWith("purchased")) {
+      const expected = normalizeIdList(v);
+      const actual = normalizeIdList(data[k]);
+      for (const id of expected) {
+        if (!actual.includes(id)) return false;
+      }
+    } else if (k === "gems" || k === "coins" || k === "level" || k === "xp") {
+      if (data[k] === undefined || Number(data[k]) !== Number(v)) return false;
+    } else if (data[k] !== undefined && data[k] !== null) {
+      if (String(data[k]) !== String(v)) return false;
+    } else if (typeof v === "string" && v !== "" && data[k] === "") {
+      return false;
+    }
+  }
+  return true;
+}
 
-                                                                                                                                                                                                                                                                                                                                                                        return reply({
-                                                                                                                                                                                                                                                                                                                                                                                banned: !!bans?.length,
-                                                                                                                                                                                                                                                                                                                                                                                        ban: bans?.[0] || null,
-                                                                                                                                                                                                                                                                                                                                                                                                accountBlocked: !!blocks?.length,
-                                                                                                                                                                                                                                                                                                                                                                                                        block: blocks?.[0] || null,
-                                                                                                                                                                                                                                                                                                                                                                                                                checkedAt: now,
-                                                                                                                                                                                                                                                                                                                                                                                                                      });
-                                                                                                                                                                                                                                                                                                                                                                                                                          }
+function buildWriteCandidates(
+  bodyObj: JsonRecord,
+  types: Record<string, string>,
+  hasAvatarLegacyField: boolean
+): JsonRecord[] {
+  const prepared: JsonRecord = { ...bodyObj };
+  for (const k of Object.keys(prepared)) {
+    if (k.startsWith("purchased") && Array.isArray(prepared[k])) {
+      if (types[k] === "text") prepared[k] = JSON.stringify(prepared[k]);
+    }
+  }
 
-                                                                                                                                                                                                                                                                                                                                                                                                                              if (!playerCode) return reply({ error: "playerCode required" }, 400);
+  const candidates: JsonRecord[] = [];
+  const pushUnique = (obj: JsonRecord) => {
+    const sig = JSON.stringify(obj);
+    if (!candidates.some((c) => JSON.stringify(c) === sig)) candidates.push(obj);
+  };
 
-                                                                                                                                                                                                                                                                                                                                                                                                                                  if (action === "ban") {
-                                                                                                                                                                                                                                                                                                                                                                                                                                        const allowed = [120, 1440, 4320, 10080, 20160, 43200];
-                                                                                                                                                                                                                                                                                                                                                                                                                                              const permanent = body.permanent === true;
-                                                                                                                                                                                                                                                                                                                                                                                                                                                    const duration = Number(body.durationMinutes);
+  const withLegacyAvatar = hasAvatarLegacyField && types.avatar !== "file";
+  const basePrepared: JsonRecord = { ...prepared };
+  if (!withLegacyAvatar) delete basePrepared.avatar;
 
-                                                                                                                                                                                                                                                                                                                                                                                                                                                          if (!permanent && !allowed.includes(duration)) {
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                  return reply({ error: "Invalid ban duration" }, 400);
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                        }
+  pushUnique(basePrepared);
 
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                              if (!reason) return reply({ error: "Reason required" }, 400);
+  // Fallback for unknown field types where PB coerced arrays to "".
+  const stringified: JsonRecord = { ...basePrepared };
+  let hasRawArrayLeft = false;
+  for (const k of Object.keys(stringified)) {
+    if (k.startsWith("purchased") && Array.isArray(stringified[k]) && types[k] !== "json") {
+      stringified[k] = JSON.stringify(stringified[k]);
+      hasRawArrayLeft = true;
+    }
+  }
+  if (hasRawArrayLeft) pushUnique(stringified);
 
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    const banId = "BAN-" + crypto.randomUUID().replaceAll("-", "").slice(0, 12).toUpperCase();
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          const now = new Date();
+  if ("avatar" in basePrepared) {
+    const noAvatar: JsonRecord = { ...basePrepared };
+    delete noAvatar.avatar;
+    pushUnique(noAvatar);
+  }
+  return candidates;
+}
 
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                const { error } = await db.from("bans").insert({
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        ban_id: banId,
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                player_code: playerCode,
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        active: true,
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                permanent,
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        banned_at: now.toISOString(),
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                expires_at: permanent ? null : Date.now() + duration * 60000,
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        reason,
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                banned_by: managerId,
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      });
+async function writePlayerRecordWithFallback(
+  pbUrl: string,
+  recordId: string | null,
+  bodyObj: JsonRecord,
+  verifyFields: boolean
+): Promise<{ ok: boolean; status: number; data: JsonRecord }> {
+  const types = await ensurePlayersShopFields(pbUrl);
+  const candidates = buildWriteCandidates(bodyObj, types, "avatar" in bodyObj);
+  const path = recordId
+    ? `/api/collections/players/records/${encodeURIComponent(recordId)}`
+    : "/api/collections/players/records";
+  const method = recordId ? "PATCH" : "POST";
 
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            if (error) throw error;
+  let lastStatus = 502;
+  let lastData: JsonRecord = {};
+  for (const candidate of candidates) {
+    try {
+      const res = await pbAdminRequest(pbUrl, path, {
+        method,
+        body: JSON.stringify(candidate),
+      });
+      const text = await res.text().catch(() => "");
+      let parsed: JsonRecord = {};
+      try {
+        const j = JSON.parse(text);
+        if (isPlainObject(j)) parsed = j;
+      } catch { /* keep {} */ }
+      lastStatus = res.status;
+      lastData = parsed;
+      if (res.ok) {
+        if (!verifyFields || writeStateConsistent(candidate, parsed)) {
+          return { ok: true, status: res.status, data: parsed };
+        }
+        // 200 but field didn't persist (e.g. text field coerced array to "") -> try next candidate.
+      }
+    } catch (err) {
+      lastStatus = 502;
+      console.error("writePlayerRecordWithFallback error:", (err as Error)?.message);
+    }
+  }
+  return { ok: false, status: lastStatus || 502, data: lastData };
+}
 
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  await db.from("ban_logs").insert({
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          ban_id: banId,
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  player_code: playerCode,
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          manager_id: managerId,
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  action: "ban",
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          reason,
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  created_at: now.toISOString(),
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        });
+function findMyPlayerInItems(items: unknown[], authUserId: string): JsonRecord | null {
+  for (const raw of items) {
+    if (!isPlainObject(raw)) continue;
+    const recUserId = typeof raw.userId === "string" ? raw.userId : "";
+    const recGoogleUid = typeof raw.googleUid === "string" ? raw.googleUid : "";
+    if (recUserId && recUserId !== authUserId) continue;
+    if (recUserId === authUserId || recGoogleUid === authUserId) return raw;
+  }
+  return null;
+}
 
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              return reply({ success: true, banId });
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  }
+async function findCallerPlayerRecord(
+  pbUrl: string,
+  authUserId: string
+): Promise<JsonRecord | null> {
+  const u = escapePbFilter(authUserId);
+  const queries = [
+    `(userId="${u}" || googleUid="${u}")`,
+    `userId="${u}"`,
+    `googleUid="${u}"`,
+  ];
+  for (let i = 0; i < queries.length; i++) {
+    const res = await pbAdminRequest(
+      pbUrl,
+      `/api/collections/players/records?filter=${encodeURIComponent(queries[i])}&perPage=5`
+    );
+    if (res.ok) {
+      const d = await res.json().catch(() => ({}));
+      const items: unknown[] = Array.isArray(d?.items) ? d.items : [];
+      const found = findMyPlayerInItems(items, authUserId);
+      if (found) return found;
+      if (i === 0) {
+        // OR query succeeded and found nothing -> user genuinely has no row.
+        return null;
+      }
+    } else {
+      await res.text().catch(() => "");
+    }
+  }
+  return null;
+}
 
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      if (action === "unban") {
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            const banId = String(body.banId || "").trim();
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  if (!banId) return reply({ error: "banId required" }, 400);
+function playerPublicView(record: JsonRecord): JsonRecord {
+  const out: JsonRecord = { ...record };
+  out.purchasedAvatars = avatarsWithDefaults(record.purchasedAvatars);
+  out.purchasedFrames = normalizeIdList(record.purchasedFrames);
+  out.purchasedCrowns = normalizeIdList(record.purchasedCrowns);
+  return out;
+}
 
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        const { data, error } = await db.from("bans")
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                .update({ active: false })
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        .eq("ban_id", banId)
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                .eq("player_code", playerCode)
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        .eq("active", true)
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                .select()
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        .maybeSingle();
+function formatPlayerOwnershipResult(
+  record: JsonRecord,
+  extra: JsonRecord
+): JsonRecord {
+  return {
+    ok: true,
+    gems: toSafeInt(record.gems, 0),
+    coins: toSafeInt(record.coins, 0),
+    level: toSafeInt(record.level, 1),
+    xp: toSafeInt(record.xp, 0),
+    name: typeof record.name === "string" ? record.name : "",
+    avatarId: typeof record.avatarId === "string" && record.avatarId ? record.avatarId : "avatar_01",
+    frameId: typeof record.frameId === "string" && record.frameId ? record.frameId : "frame_none",
+    crownId: typeof record.crownId === "string" && record.crownId ? record.crownId : "crown_none",
+    purchasedAvatars: avatarsWithDefaults(record.purchasedAvatars),
+    purchasedFrames: normalizeIdList(record.purchasedFrames),
+    purchasedCrowns: normalizeIdList(record.purchasedCrowns),
+    ...extra,
+  };
+}
 
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              if (error) throw error;
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    if (!data) return reply({ error: "Active ban not found" }, 404);
+// --- Hardened PocketBase collection API rules (applied ONLY by owner) -------
+// NOTE: users.manageRule is intentionally NEVER set — non-empty manageRule would
+// grant HasManageAccess() which skips oldPassword checks on password changes.
+// Friendly collections are NOT restricted here because cross-record lobby
+// cleanup / non-owner member-count updates require broader rules or pb_hooks.
+const AUTH_ONLY_RULE = '@request.auth.id != ""';
+const HARDENED_PB_RULES: Record<string, Record<string, string | null>> = {
+  players: {
+    listRule: AUTH_ONLY_RULE,
+    viewRule: AUTH_ONLY_RULE,
+    createRule: null,
+    updateRule: null,
+    deleteRule: null,
+  },
+  adminAccess: {
+    listRule: "userId = @request.auth.id",
+    viewRule: "userId = @request.auth.id",
+    createRule: null,
+    updateRule: null,
+    deleteRule: null,
+  },
+  users: {
+    listRule: "id = @request.auth.id",
+    viewRule: "id = @request.auth.id",
+    updateRule: "id = @request.auth.id && @request.body.blocked:isset = false",
+    deleteRule: null,
+  },
+  securityLogs: {
+    listRule: null,
+    viewRule: null,
+    createRule: null,
+    updateRule: null,
+    deleteRule: null,
+  },
+};
 
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          await db.from("ban_logs").insert({
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  ban_id: banId,
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          player_code: playerCode,
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  manager_id: managerId,
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          action: "unban",
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  reason: String(body.reason || ""),
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          created_at: new Date().toISOString(),
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                });
+type ActionResult = { status: number; payload: unknown; extraHeaders?: Record<string, string> };
 
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      return reply({ success: true });
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          }
+function resultReply(r: ActionResult): Response {
+  return reply(r.payload, r.status, r.extraHeaders || {});
+}
 
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              if (action === "block") {
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    if (!isOwner) return reply({ error: "Owner only" }, 403);
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          if (!reason) return reply({ error: "Reason required" }, 400);
+function hasForeignUserField(body: JsonRecord, authUserId: string): string | null {
+  for (const key of ["userId", "googleUid"]) {
+    const v = body[key];
+    if (typeof v === "string" && v.trim() !== "" && v.trim() !== authUserId) {
+      return `${key}=${v.trim().slice(0, 64)}`;
+    }
+  }
+  return null;
+}
 
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                const blockId = "BLK-" + crypto.randomUUID().replaceAll("-", "").slice(0, 12).toUpperCase();
+function requestedRecordId(body: JsonRecord): string {
+  const raw = body.recordId !== undefined ? body.recordId : body.playerRecordId;
+  return typeof raw === "string" ? raw.trim() : "";
+}
 
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      const { error } = await db.from("account_blocks").insert({
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              block_id: blockId,
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      player_code: playerCode,
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              active: true,
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      blocked_at: new Date().toISOString(),
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              reason,
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      blocked_by: managerId,
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            });
+Deno.serve(async (req: Request) => {
+  if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
 
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  if (error) throw error;
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        return reply({ success: true, blockId });
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            }
+  try {
+    const PB_URL = Deno.env.get("PB_URL");
+    const url = new URL(req.url);
+    const segments = url.pathname.split("/").filter(Boolean);
+    const lastSeg = segments.length > 0 ? segments[segments.length - 1] : "";
 
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                if (action === "unblock") {
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      if (!isOwner) return reply({ error: "Owner only" }, 403);
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            const blockId = String(body.blockId || "").trim();
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  if (!blockId) return reply({ error: "blockId required" }, 400);
+    // Content-Length pre-check before buffering the body.
+    const contentLength = Number(req.headers.get("content-length") || "0");
+    if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
+      if (PB_URL) {
+        await logSecurityEvent(PB_URL, {
+          eventType: "oversized_body",
+          severity: "medium",
+          ip: getClientIp(req),
+          action: lastSeg || "wartlo-api",
+          detail: { contentLength, cap: MAX_BODY_BYTES },
+        });
+      }
+      return reply({ error: "Request body too large", code: "PAYLOAD_TOO_LARGE" }, 413);
+    }
 
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        const { data, error } = await db.from("account_blocks")
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                .update({ active: false })
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        .eq("block_id", blockId)
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                .eq("player_code", playerCode)
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        .eq("active", true)
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                .select()
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        .maybeSingle();
+    let rawText = "";
+    if (req.method !== "GET" && req.method !== "HEAD" && req.method !== "OPTIONS") {
+      rawText = await req.text();
+      if (new TextEncoder().encode(rawText).length > MAX_BODY_BYTES) {
+        if (PB_URL) {
+          await logSecurityEvent(PB_URL, {
+            eventType: "oversized_body",
+            severity: "medium",
+            ip: getClientIp(req),
+            action: lastSeg || "wartlo-api",
+            detail: { bytes: new TextEncoder().encode(rawText).length, cap: MAX_BODY_BYTES },
+          });
+        }
+        return reply({ error: "Request body too large", code: "PAYLOAD_TOO_LARGE" }, 413);
+      }
+    }
 
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              if (error) throw error;
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    if (!data) return reply({ error: "Active block not found" }, 404);
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          return reply({ success: true });
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              }
+    let parsedBody: JsonRecord = {};
+    let invalidJson = false;
+    if (rawText.trim() !== "") {
+      try {
+        const parsed = JSON.parse(rawText);
+        if (isPlainObject(parsed)) parsedBody = parsed;
+      } catch {
+        invalidJson = true;
+      }
+    }
 
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  if (action === "logs") {
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        if (!isOwner) return reply({ error: "Owner only" }, 403);
+    const action = lastSeg && lastSeg !== "wartlo-api"
+      ? lastSeg
+      : (typeof parsedBody.action === "string" ? parsedBody.action.trim() : "");
 
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              const { data, error } = await db.from("ban_logs")
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      .select("*")
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              .order("created_at", { ascending: false })
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      .limit(100);
+    // Health endpoint stays unauthenticated and does not depend on env config.
+    if (action === "health") {
+      return reply({ status: "ok", service: "MAFIA WARTLO" });
+    }
 
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            if (error) throw error;
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  return reply({ logs: data });
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      }
+    if (!PB_URL) {
+      return reply({ error: "Server configuration missing" }, 500);
+    }
 
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          return reply({ error: "Unknown endpoint" }, 404);
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            } catch (error) {
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                console.error(error);
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    return reply({ error: "Internal server error" }, 500);
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      }
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      });
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      
+    const clientIp = getClientIp(req);
+
+    const ipRate = checkRateLimit(`ip:${clientIp}`, 120);
+    if (!ipRate.allowed) {
+      await logSecurityEvent(PB_URL, {
+        eventType: "rate_limit",
+        severity: "medium",
+        ip: clientIp,
+        action,
+        detail: { scope: "ip", limit: 120 },
+      });
+      return reply({ error: "Too many requests", code: "RATE_LIMITED" }, 429, {
+        "Retry-After": String(ipRate.retryAfterSec),
+      });
+    }
+
+    if (invalidJson && req.method === "POST") {
+      return reply({ error: "Invalid JSON body" }, 400);
+    }
+
+    const token = (req.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
+    if (!token) return reply({ error: "Unauthorized" }, 401);
+
+    // One bounded deadline shared by every upstream call in a voice-ice request.
+    // The client declares its socket read timeout minus safety margin, so this
+    // function can never outlast the client's budget (no 7s vs 20s mismatch).
+    const isVoiceIce = action === "voice-ice";
+    const requestedVoiceBudget = Number(req.headers.get("x-wartlo-ice-timeout-ms"));
+    const voiceBudgetMs = Number.isFinite(requestedVoiceBudget)
+      ? Math.max(6000, Math.min(18000, Math.round(requestedVoiceBudget)))
+      : 18000;
+    const voiceDeadline = isVoiceIce ? AbortSignal.timeout(voiceBudgetMs) : null;
+    const stageSignal = (stageMs: number) => {
+      const stage = AbortSignal.timeout(stageMs);
+      if (!voiceDeadline) return stage;
+      return typeof AbortSignal.any === "function"
+        ? AbortSignal.any([voiceDeadline, stage])
+        : voiceDeadline;
+    };
+
+    // Verify the user's PocketBase session via auth-refresh.
+    let authRes: Response;
+    try {
+      authRes = await fetch(`${PB_URL}/api/collections/users/auth-refresh`, {
+        method: "POST",
+        headers: { Authorization: token },
+        signal: stageSignal(5000),
+      });
+    } catch {
+      return reply({ error: "Authentication service temporarily unavailable" }, 502);
+    }
+    if (authRes.status === 401 || authRes.status === 403) {
+      return reply({ error: "Invalid session" }, 401);
+    }
+    if (!authRes.ok) {
+      console.error("PocketBase auth-refresh failed:", authRes.status);
+      return reply({ error: "Authentication service temporarily unavailable" }, 502);
+    }
+    let authData: { record?: { id?: string; blocked?: boolean }; token?: string };
+    try {
+      authData = await authRes.json();
+    } catch {
+      return reply({ error: "Authentication service returned invalid data" }, 502);
+    }
+    const userId = authData?.record?.id;
+    const freshToken: string = typeof authData.token === "string" && authData.token
+      ? authData.token
+      : token;
+
+    if (!userId) return reply({ error: "User not found" }, 401);
+
+    // Blocked accounts are rejected server-side on EVERY wartlo-api action.
+    if (authData.record && authData.record.blocked === true) {
+      await logSecurityEvent(PB_URL, {
+        eventType: "blocked_account_attempt",
+        severity: "high",
+        userId,
+        ip: clientIp,
+        action,
+        detail: {},
+      });
+      return reply({ error: "Account is blocked", code: "ACCOUNT_BLOCKED" }, 403);
+    }
+
+    const userRate = checkRateLimit(`user:${userId}`, 90);
+    if (!userRate.allowed) {
+      await logSecurityEvent(PB_URL, {
+        eventType: "rate_limit",
+        severity: "medium",
+        userId,
+        ip: clientIp,
+        action,
+        detail: { scope: "user_general", limit: 90 },
+      });
+      return reply({ error: "Too many requests", code: "RATE_LIMITED" }, 429, {
+        "Retry-After": String(userRate.retryAfterSec),
+      });
+    }
+
+    const postOnly = async (
+      r: () => Promise<ActionResult>
+    ): Promise<ActionResult> => {
+      if (req.method !== "POST") {
+        return { status: 405, payload: { error: "POST required" } };
+      }
+      return r();
+    };
+
+    const rateLimitGuard = async (
+      key: string,
+      limit: number
+    ): Promise<ActionResult | null> => {
+      const rl = checkRateLimit(key, limit);
+      if (rl.allowed) return null;
+      await logSecurityEvent(PB_URL, {
+        eventType: "rate_limit",
+        severity: "medium",
+        userId,
+        ip: clientIp,
+        action,
+        detail: { limit, windowMs: 60000 },
+      });
+      return {
+        status: 429,
+        payload: { ok: false, error: "Too many requests", code: "RATE_LIMITED", retryAfter: rl.retryAfterSec },
+        extraHeaders: { "Retry-After": String(rl.retryAfterSec) },
+      };
+    };
+
+    // ======================================================================
+    // MAFIA WARTLO: authenticated TURN ICE config for friendly-room members.
+    // Keep this branch BEFORE the adminAccess check so ordinary players can use it.
+    // ======================================================================
+    if (action === "voice-ice") {
+      if (req.method !== "POST") {
+        return reply({ error: "POST required" }, 405);
+      }
+      const rl = checkRateLimit(`voice:${userId}`, 40);
+      if (!rl.allowed) {
+        await logSecurityEvent(PB_URL, {
+          eventType: "rate_limit",
+          severity: "medium",
+          userId,
+          ip: clientIp,
+          action,
+          detail: { limit: 40 },
+        });
+        return reply({ error: "Too many requests", code: "RATE_LIMITED" }, 429, {
+          "Retry-After": String(rl.retryAfterSec),
+        });
+      }
+
+      const sessionId = String(parsedBody.sessionId || "").trim();
+      if (!sessionId || sessionId.length > 128) {
+        return reply({ error: "Valid sessionId required" }, 400);
+      }
+
+      // Membership is checked strictly for the authenticated user in this
+      // sessionId, using the fresh token returned by auth-refresh.
+      const memberUrl = new URL(`${PB_URL}/api/collections/friendlyGamePlayers/records`);
+      memberUrl.searchParams.set("filter", `userId="${userId}" && sessionId="${sessionId.replace(/\\/g, "\\\\").replace(/"/g, "\\\"")}"`);
+      memberUrl.searchParams.set("perPage", "1");
+
+      let memberRes: Response;
+      try {
+        memberRes = await fetch(memberUrl.toString(), {
+          headers: { Authorization: freshToken },
+          signal: stageSignal(5000),
+        });
+      } catch {
+        return reply({ error: "Room membership check temporarily unavailable" }, 502);
+      }
+      if (memberRes.status === 401 || memberRes.status === 403) {
+        return reply({ error: "Room membership check denied" }, 403);
+      }
+      if (!memberRes.ok) {
+        console.error("Friendly room membership check failed:", memberRes.status);
+        return reply({ error: "Room membership check failed" }, 502);
+      }
+
+      let memberData: { items?: unknown[] };
+      try {
+        memberData = await memberRes.json();
+      } catch {
+        return reply({ error: "Room membership check failed" }, 502);
+      }
+      if (!Array.isArray(memberData?.items) || memberData.items.length === 0) {
+        return reply({ error: "You are not a member of this friendly room" }, 403);
+      }
+
+      const meteredCredentialApiKey = Deno.env.get("METERED_CREDENTIAL_API_KEY");
+      if (!meteredCredentialApiKey) {
+        return reply({ error: "TURN service is not configured", code: "TURN_NOT_CONFIGURED" }, 503);
+      }
+
+      const meteredUrl = new URL("https://mafiawartlo.metered.live/api/v1/turn/credentials");
+      meteredUrl.searchParams.set("apiKey", meteredCredentialApiKey);
+      let meteredRes: Response;
+      try {
+        meteredRes = await fetch(meteredUrl.toString(), {
+          headers: { Accept: "application/json" },
+          signal: stageSignal(8000),
+        });
+      } catch {
+        return reply({ error: "TURN credentials temporarily unavailable" }, 502);
+      }
+      if (!meteredRes.ok) {
+        const meteredErrorText = await meteredRes.text();
+        const safeMeteredErrorText = meteredErrorText
+          .replaceAll(meteredCredentialApiKey, "[REDACTED]")
+          .replace(/apiKey=[^&\s]*/gi, "apiKey=[REDACTED]")
+          .slice(0, 1000);
+        console.error("Metered TURN credential request failed:", {
+          status: meteredRes.status,
+          response: safeMeteredErrorText,
+        });
+        if (meteredRes.status === 401 || meteredRes.status === 403) {
+          return reply({ error: "TURN credential key rejected", code: "TURN_KEY_REJECTED" }, 503);
+        }
+        return reply({ error: "TURN credentials temporarily unavailable" }, 502);
+      }
+
+      let rawServers: unknown;
+      try {
+        rawServers = await meteredRes.json();
+      } catch {
+        return reply({ error: "Metered returned an invalid ICE server list" }, 502);
+      }
+
+      // Normalize to the contract expected by FriendlyVoiceManager:
+      // { iceServers: [{ urls: string[], username?: string, credential?: string }] }
+      const normalized: Array<{ urls: string[]; username?: string; credential?: string }> = [];
+      const rawList: unknown[] = Array.isArray(rawServers)
+        ? rawServers
+        : (rawServers && typeof rawServers === "object" && Array.isArray((rawServers as { iceServers?: unknown }).iceServers)
+          ? (rawServers as { iceServers: unknown[] }).iceServers : []);
+      for (const rawItem of rawList) {
+        const server = isPlainObject(rawItem) ? rawItem : {};
+        const rawUrls = Array.isArray(server.urls) ? server.urls : [server.urls];
+        const urls = rawUrls.filter((value: unknown): value is string =>
+          typeof value === "string" && /^(stun|turn|turns):/i.test(value));
+        if (urls.length === 0) continue;
+        const entry: { urls: string[]; username?: string; credential?: string } = { urls };
+        if (typeof server.username === "string" && server.username
+          && !server.username.includes(meteredCredentialApiKey)) {
+          entry.username = server.username;
+        }
+        if (typeof server.credential === "string" && server.credential
+          && !server.credential.includes(meteredCredentialApiKey)) {
+          entry.credential = server.credential;
+        }
+        normalized.push(entry);
+      }
+      if (!normalized.some((server) => server.urls.some((u) => /^(turn|turns):/i.test(u)))) {
+        return reply({ error: "Metered returned an invalid ICE server list" }, 502);
+      }
+
+      // No TTL is guessed. Only an explicit upstream Cache-Control max-age is
+      // forwarded (private), otherwise the client keeps its own refresh schedule.
+      const maxAge = meteredRes.headers.get("cache-control")?.match(/max-age=(\d+)/)?.[1];
+      if (maxAge) {
+        return new Response(JSON.stringify({ iceServers: normalized }), {
+          status: 200,
+          headers: { ...cors, "Content-Type": "application/json", "Cache-Control": `private, max-age=${maxAge}` },
+        });
+      }
+
+      return reply({ iceServers: normalized });
+    }
+
+    // ======================================================================
+    // Server-authoritative economy, ownership and account actions
+    // ======================================================================
+
+    if (action === "purchase_item") {
+      const out = await postOnly(async (): Promise<ActionResult> => {
+        const limited = await rateLimitGuard(`purchase:${userId}`, 12);
+        if (limited) return limited;
+
+        const foreign = hasForeignUserField(parsedBody, userId);
+        if (foreign) {
+          await logSecurityEvent(PB_URL, {
+            eventType: "idor_attempt",
+            severity: "high",
+            userId,
+            ip: clientIp,
+            action,
+            detail: { field: foreign, itemType: parsedBody.itemType, itemId: parsedBody.itemId },
+          });
+          return { status: 403, payload: { ok: false, code: "FORBIDDEN_TARGET", error: "Forbidden target user" } };
+        }
+
+        const itemType = typeof parsedBody.itemType === "string" ? parsedBody.itemType.trim() : "";
+        const itemId = typeof parsedBody.itemId === "string" ? parsedBody.itemId.trim() : "";
+        if (!SHOP_CATALOG[itemType] || !Object.prototype.hasOwnProperty.call(SHOP_CATALOG[itemType], itemId)) {
+          return { status: 400, payload: { ok: false, code: "INVALID_ITEM", error: "Invalid item" } };
+        }
+        if (itemId.length > 64 || !/^[A-Za-z0-9_-]+$/.test(itemId)) {
+          return { status: 400, payload: { ok: false, code: "INVALID_ITEM", error: "Invalid item id" } };
+        }
+
+        const tamperedKeys = findPrivilegedBodyKeys(parsedBody);
+        if (tamperedKeys.length > 0) {
+          await logSecurityEvent(PB_URL, {
+            eventType: "price_tampering",
+            severity: "high",
+            userId,
+            ip: clientIp,
+            action,
+            detail: {
+              keys: tamperedKeys,
+              clientPrice: parsedBody.price,
+              clientGems: parsedBody.gems,
+              itemType,
+              itemId,
+            },
+          });
+        }
+
+        const rawReqId = typeof parsedBody.requestId === "string"
+          ? parsedBody.requestId.trim()
+          : "";
+        const reqId = /^[A-Za-z0-9_-]{8,80}$/.test(rawReqId) ? rawReqId : "";
+        const idemKey = reqId ? `purchase:${userId}:${reqId}` : "";
+        const cached = getIdempotent(idemKey);
+        if (cached !== undefined) return { status: 200, payload: cached };
+
+        const outcome = await withUserLock(userId, async (): Promise<ActionResult> => {
+          const cachedInside = getIdempotent(idemKey);
+          if (cachedInside !== undefined) return { status: 200, payload: cachedInside };
+
+          const record = await findCallerPlayerRecord(PB_URL, userId);
+          if (!record || typeof record.id !== "string" || !record.id) {
+            return { status: 400, payload: { ok: false, code: "PLAYER_NOT_FOUND", error: "Player profile not found" } };
+          }
+
+          const reqRecordId = requestedRecordId(parsedBody);
+          if (reqRecordId && reqRecordId !== record.id) {
+            await logSecurityEvent(PB_URL, {
+              eventType: "idor_attempt",
+              severity: "high",
+              userId,
+              ip: clientIp,
+              action,
+              detail: { recordId: reqRecordId },
+            });
+            return { status: 403, payload: { ok: false, code: "FORBIDDEN_TARGET", error: "Forbidden record target" } };
+          }
+
+          const purchasedField = PURCHASED_FIELD_MAP[itemType];
+          const currentOwned = itemType === "avatar"
+            ? avatarsWithDefaults(record[purchasedField])
+            : normalizeIdList(record[purchasedField]);
+          const serverPrice = SHOP_CATALOG[itemType][itemId];
+          const currentGems = Math.max(0, toSafeInt(record.gems, 0));
+
+          if (currentOwned.includes(itemId)) {
+            const payload = formatPlayerOwnershipResult(record, {
+              alreadyOwned: true,
+              itemType,
+              itemId,
+            });
+            if (idemKey) putIdempotent(idemKey, payload);
+            return { status: 200, payload };
+          }
+
+          if (currentGems < serverPrice) {
+            return { status: 400, payload: { ok: false, code: "INSUFFICIENT_GEMS", error: "Insufficient gems" } };
+          }
+
+          const updatedList = [...currentOwned, itemId];
+          const patchBody: JsonRecord = {
+            gems: currentGems - serverPrice,
+            [purchasedField]: updatedList,
+          };
+          const writeRes = await writePlayerRecordWithFallback(PB_URL, record.id, patchBody, true);
+          if (!writeRes.ok) {
+            await logSecurityEvent(PB_URL, {
+              eventType: "purchase_write_failed",
+              severity: "medium",
+              userId,
+              ip: clientIp,
+              action,
+              detail: { itemType, itemId, status: writeRes.status },
+            });
+            return { status: 502, payload: { ok: false, code: "PURCHASE_FAILED", error: "Purchase could not be persisted" } };
+          }
+
+          const merged: JsonRecord = { ...record, ...writeRes.data };
+          merged[purchasedField] = updatedList;
+          merged.gems = writeRes.data.gems !== undefined
+            ? writeRes.data.gems
+            : currentGems - serverPrice;
+
+          const payload = formatPlayerOwnershipResult(merged, {
+            alreadyOwned: false,
+            itemType,
+            itemId,
+          });
+          if (idemKey) putIdempotent(idemKey, payload);
+
+          await logSecurityEvent(PB_URL, {
+            eventType: "purchase_item",
+            severity: "info",
+            userId,
+            ip: clientIp,
+            action,
+            detail: { itemType, itemId, serverPrice },
+          });
+
+          return { status: 200, payload };
+        });
+
+        return outcome;
+      });
+      return resultReply(out);
+    }
+
+    if (action === "equip_item") {
+      const res = await postOnly(async (): Promise<ActionResult> => {
+        const limited = await rateLimitGuard(`equip:${userId}`, 30);
+        if (limited) return limited;
+
+        const itemType = typeof parsedBody.itemType === "string" ? parsedBody.itemType.trim() : "";
+        const itemId = typeof parsedBody.itemId === "string" ? parsedBody.itemId.trim() : "";
+        if (!(itemType in SHOP_CATALOG)) {
+          return { status: 400, payload: { ok: false, code: "INVALID_ITEM_TYPE", error: "Invalid itemType" } };
+        }
+        if (!itemId || itemId.length > 64 || !/^[A-Za-z0-9_-]+$/.test(itemId)) {
+          return { status: 400, payload: { ok: false, code: "INVALID_ITEM", error: "Invalid itemId" } };
+        }
+
+        const catalog = SHOP_CATALOG[itemType];
+        const isDefaultSlot = (itemType === "frame" && itemId === "frame_none")
+          || (itemType === "crown" && itemId === "crown_none");
+        if (!isDefaultSlot && !Object.prototype.hasOwnProperty.call(catalog, itemId)) {
+          return { status: 400, payload: { ok: false, code: "INVALID_ITEM", error: "Unknown item" } };
+        }
+
+        const foreign = hasForeignUserField(parsedBody, userId);
+        if (foreign) {
+          await logSecurityEvent(PB_URL, {
+            eventType: "idor_attempt",
+            severity: "high",
+            userId,
+            ip: clientIp,
+            action,
+            detail: { field: foreign, itemType, itemId },
+          });
+          return { status: 403, payload: { ok: false, code: "FORBIDDEN_TARGET", error: "Forbidden target user" } };
+        }
+
+        const tamperedKeys = findPrivilegedBodyKeys(parsedBody);
+        if (tamperedKeys.length > 0) {
+          await logSecurityEvent(PB_URL, {
+            eventType: "price_tampering",
+            severity: "medium",
+            userId,
+            ip: clientIp,
+            action,
+            detail: { keys: tamperedKeys },
+          });
+        }
+
+        const outcome = await withUserLock(userId, async (): Promise<ActionResult> => {
+          const record = await findCallerPlayerRecord(PB_URL, userId);
+          if (!record || typeof record.id !== "string" || !record.id) {
+            return { status: 400, payload: { ok: false, code: "PLAYER_NOT_FOUND", error: "Player profile not found" } };
+          }
+
+          const reqRecordId = requestedRecordId(parsedBody);
+          if (reqRecordId && reqRecordId !== record.id) {
+            await logSecurityEvent(PB_URL, {
+              eventType: "idor_attempt",
+              severity: "high",
+              userId,
+              ip: clientIp,
+              action,
+              detail: { recordId: reqRecordId },
+            });
+            return { status: 403, payload: { ok: false, code: "FORBIDDEN_TARGET", error: "Forbidden record target" } };
+          }
+
+          let owned = false;
+          if (isDefaultSlot || (itemType === "avatar" && (DEFAULT_FREE_AVATARS.includes(itemId) || AVATAR_PRICES[itemId] === 0))) {
+            owned = true;
+          } else {
+            owned = normalizeIdList(record[PURCHASED_FIELD_MAP[itemType]]).includes(itemId);
+          }
+
+          if (!owned) {
+            await logSecurityEvent(PB_URL, {
+              eventType: "equip_unowned",
+              severity: "high",
+              userId,
+              ip: clientIp,
+              action,
+              detail: { itemType, itemId },
+            });
+            return { status: 403, payload: { ok: false, code: "NOT_OWNED", error: "Item not owned" } };
+          }
+
+          const patchBody: JsonRecord = itemType === "avatar"
+            ? { avatarId: itemId, avatar: itemId }
+            : itemType === "frame"
+              ? { frameId: itemId }
+              : { crownId: itemId };
+
+          const writeRes = await writePlayerRecordWithFallback(PB_URL, record.id, patchBody, true);
+          if (!writeRes.ok) {
+            return { status: 502, payload: { ok: false, code: "EQUIP_FAILED", error: "Equip failed" } };
+          }
+
+          const merged: JsonRecord = { ...record, ...writeRes.data };
+          merged.avatarId = itemType === "avatar" ? itemId : merged.avatarId;
+          merged.frameId = itemType === "frame" ? itemId : merged.frameId;
+          merged.crownId = itemType === "crown" ? itemId : merged.crownId;
+
+          // Equipping NEVER modifies purchased* or balances.
+          return {
+            status: 200,
+            payload: formatPlayerOwnershipResult(merged, { itemType, itemId }),
+          };
+        });
+
+        return outcome;
+      });
+      return resultReply(res);
+    }
+
+    if (action === "update_name") {
+      const res = await postOnly(async (): Promise<ActionResult> => {
+        const limited = await rateLimitGuard(`name:${userId}`, 6);
+        if (limited) return limited;
+
+        const rawName = parsedBody.name !== undefined ? parsedBody.name : parsedBody.username;
+        const newName = typeof rawName === "string" ? rawName.trim() : "";
+        if (newName.length < 2 || newName.length > 20 || /[\u0000-\u001F\u007F-\u009F]/.test(newName)) {
+          return { status: 400, payload: { ok: false, code: "INVALID_NAME", error: "Name must be 2-20 characters" } };
+        }
+
+        const foreign = hasForeignUserField(parsedBody, userId);
+        if (foreign) {
+          await logSecurityEvent(PB_URL, {
+            eventType: "idor_attempt",
+            severity: "high",
+            userId,
+            ip: clientIp,
+            action,
+            detail: { field: foreign },
+          });
+          return { status: 403, payload: { ok: false, code: "FORBIDDEN_TARGET", error: "Forbidden target user" } };
+        }
+
+        const tamperedKeys = findPrivilegedBodyKeys(parsedBody);
+        if (tamperedKeys.length > 0) {
+          await logSecurityEvent(PB_URL, {
+            eventType: "price_tampering",
+            severity: "medium",
+            userId,
+            ip: clientIp,
+            action,
+            detail: { keys: tamperedKeys, clientCoins: parsedBody.coins },
+          });
+        }
+
+        const outcome = await withUserLock(userId, async (): Promise<ActionResult> => {
+          const record = await findCallerPlayerRecord(PB_URL, userId);
+          if (!record || typeof record.id !== "string" || !record.id) {
+            return { status: 400, payload: { ok: false, code: "PLAYER_NOT_FOUND", error: "Player profile not found" } };
+          }
+
+          const reqRecordId = requestedRecordId(parsedBody);
+          if (reqRecordId && reqRecordId !== record.id) {
+            await logSecurityEvent(PB_URL, {
+              eventType: "idor_attempt",
+              severity: "high",
+              userId,
+              ip: clientIp,
+              action,
+              detail: { recordId: reqRecordId },
+            });
+            return { status: 403, payload: { ok: false, code: "FORBIDDEN_TARGET", error: "Forbidden record target" } };
+          }
+
+          const currentName = typeof record.name === "string" ? record.name : "";
+          if (newName === currentName) {
+            return { status: 200, payload: formatPlayerOwnershipResult(record, { charged: 0 }) };
+          }
+
+          const currentCoins = Math.max(0, toSafeInt(record.coins, 0));
+          if (currentCoins < NAME_CHANGE_COST) {
+            return { status: 400, payload: { ok: false, code: "INSUFFICIENT_COINS", error: "Insufficient coins" } };
+          }
+
+          const writeRes = await writePlayerRecordWithFallback(
+            PB_URL,
+            record.id,
+            { name: newName, coins: currentCoins - NAME_CHANGE_COST },
+            true
+          );
+          if (!writeRes.ok) {
+            return { status: 502, payload: { ok: false, code: "NAME_UPDATE_FAILED", error: "Name change failed" } };
+          }
+
+          const merged: JsonRecord = { ...record, ...writeRes.data, name: newName };
+          merged.coins = writeRes.data.coins !== undefined
+            ? writeRes.data.coins
+            : currentCoins - NAME_CHANGE_COST;
+          return {
+            status: 200,
+            payload: formatPlayerOwnershipResult(merged, { charged: NAME_CHANGE_COST }),
+          };
+        });
+        return outcome;
+      });
+      return resultReply(res);
+    }
+
+    if (action === "register_player") {
+      const res = await postOnly(async (): Promise<ActionResult> => {
+        const limited = await rateLimitGuard(`register:${userId}`, 5);
+        if (limited) return limited;
+
+        const rawName = parsedBody.username !== undefined ? parsedBody.username : parsedBody.name;
+        const username = typeof rawName === "string" ? rawName.trim() : "";
+        if (!username || username.length > 20 || /[\u0000-\u001F\u007F-\u009F]/.test(username)) {
+          return { status: 400, payload: { ok: false, code: "INVALID_NAME", error: "Invalid username" } };
+        }
+
+        // Never trust client-supplied userId/coins/stats: force server values.
+        const foreign = hasForeignUserField(parsedBody, userId);
+        if (foreign) {
+          await logSecurityEvent(PB_URL, {
+            eventType: "idor_attempt",
+            severity: "high",
+            userId,
+            ip: clientIp,
+            action,
+            detail: { field: foreign },
+          });
+          return { status: 403, payload: { ok: false, code: "FORBIDDEN_TARGET", error: "Forbidden target user" } };
+        }
+        const tamperedKeys = findPrivilegedBodyKeys(parsedBody);
+        if (tamperedKeys.length > 0) {
+          await logSecurityEvent(PB_URL, {
+            eventType: "price_tampering",
+            severity: "high",
+            userId,
+            ip: clientIp,
+            action,
+            detail: { keys: tamperedKeys, clientCoins: parsedBody.coins, clientGems: parsedBody.gems },
+          });
+        }
+
+        const outcome = await withUserLock(userId, async (): Promise<ActionResult> => {
+          const existing = await findCallerPlayerRecord(PB_URL, userId);
+          if (existing) {
+            return {
+              status: 200,
+              payload: { ok: true, alreadyExists: true, player: playerPublicView(existing) },
+            };
+          }
+
+          // Server-side username uniqueness check (superuser read).
+          const nameFilter = encodeURIComponent(`username="${escapePbFilter(username)}"`);
+          const dupRes = await pbAdminRequest(
+            PB_URL,
+            `/api/collections/players/records?filter=${nameFilter}&perPage=1`
+          );
+          if (dupRes.ok) {
+            const dupData = await dupRes.json().catch(() => ({}));
+            if (Array.isArray(dupData?.items) && dupData.items.length > 0) {
+              return {
+                status: 400,
+                payload: { ok: false, code: "USERNAME_TAKEN", error: "Username already taken" },
+              };
+            }
+          } else {
+            await dupRes.text().catch(() => "");
+          }
+
+          const createBody: JsonRecord = {
+            playerId: "WRT-" + userId.substring(0, 8).toUpperCase(),
+            userId,
+            googleUid: userId,
+            name: username,
+            username,
+            phone: "",
+            phoneVerified: true,
+            level: 1,
+            xp: 0,
+            coins: STARTER_COINS,
+            gems: 0,
+            cups: 0,
+            citizenWins: 0,
+            mafiaWins: 0,
+            totalGames: 0,
+            totalWins: 0,
+            totalLosses: 0,
+            avatar: "avatar_01",
+            avatarId: "avatar_01",
+            frameId: "frame_none",
+            crownId: "crown_none",
+            purchasedAvatars: [...DEFAULT_FREE_AVATARS],
+            purchasedFrames: [],
+            purchasedCrowns: [],
+          };
+
+          const createRes = await writePlayerRecordWithFallback(PB_URL, null, createBody, true);
+          if (!createRes.ok) {
+            await logSecurityEvent(PB_URL, {
+              eventType: "register_player_failed",
+              severity: "medium",
+              userId,
+              ip: clientIp,
+              action,
+              detail: { status: createRes.status },
+            });
+            return {
+              status: 400,
+              payload: { ok: false, code: "REGISTER_FAILED", error: "Could not create player profile" },
+            };
+          }
+
+          const created: JsonRecord = { ...createBody, ...createRes.data };
+          created.userId = userId;
+          created.googleUid = userId;
+          created.coins = toSafeInt(createRes.data.coins, STARTER_COINS);
+          created.gems = toSafeInt(createRes.data.gems, 0);
+
+          await logSecurityEvent(PB_URL, {
+            eventType: "register_player",
+            severity: "info",
+            userId,
+            ip: clientIp,
+            action,
+            detail: { playerRecordId: created.id },
+          });
+
+          return {
+            status: 200,
+            payload: { ok: true, alreadyExists: false, player: playerPublicView(created) },
+          };
+        });
+        return outcome;
+      });
+      return resultReply(res);
+    }
+
+    if (action === "set_initial_password") {
+      const res = await postOnly(async (): Promise<ActionResult> => {
+        const limited = await rateLimitGuard(`initpw:${userId}`, 5);
+        if (limited) return limited;
+
+        const password = typeof parsedBody.password === "string" ? parsedBody.password : "";
+        if (password.length < 8 || password.length > 72) {
+          return { status: 400, payload: { ok: false, code: "INVALID_PASSWORD", error: "Password must be 8-72 characters" } };
+        }
+
+        const outcome = await withUserLock(userId, async (): Promise<ActionResult> => {
+          // Allowed ONLY before a players profile exists (Google OAuth signup setup).
+          // Once a player profile exists, password changes must go through the
+          // normal oldPassword flow in PocketBase.
+          const existingPlayer = await findCallerPlayerRecord(PB_URL, userId);
+          if (existingPlayer) {
+            await logSecurityEvent(PB_URL, {
+              eventType: "initial_password_rejected",
+              severity: "medium",
+              userId,
+              ip: clientIp,
+              action,
+              detail: { reason: "player_record_exists" },
+            });
+            return {
+              status: 400,
+              payload: { ok: false, code: "PASSWORD_SETUP_CLOSED", error: "Initial password setup is no longer allowed" },
+            };
+          }
+
+          let pbRes: Response;
+          try {
+            pbRes = await pbAdminRequest(
+              PB_URL,
+              `/api/collections/users/records/${encodeURIComponent(userId)}`,
+              {
+                method: "PATCH",
+                body: JSON.stringify({ password, passwordConfirm: password }),
+              }
+            );
+          } catch {
+            return { status: 502, payload: { ok: false, error: "Password service unavailable" } };
+          }
+          const text = await pbRes.text().catch(() => "");
+          if (!pbRes.ok) {
+            await logSecurityEvent(PB_URL, {
+              eventType: "initial_password_failed",
+              severity: "medium",
+              userId,
+              ip: clientIp,
+              action,
+              detail: { status: pbRes.status, hasBody: text.length > 0 },
+            });
+            return { status: 400, payload: { ok: false, code: "PASSWORD_SET_FAILED", error: "Could not set password" } };
+          }
+
+          await logSecurityEvent(PB_URL, {
+            eventType: "set_initial_password",
+            severity: "info",
+            userId,
+            ip: clientIp,
+            action,
+            detail: {},
+          });
+
+          return { status: 200, payload: { ok: true } };
+        });
+        return outcome;
+      });
+      return resultReply(res);
+    }
+
+    if (action === "set_blocked") {
+      const res = await postOnly(async (): Promise<ActionResult> => {
+        const staff = await getStaffAccess(PB_URL, userId);
+        if (!staff.isStaff) {
+          await logSecurityEvent(PB_URL, {
+            eventType: "unauthorized_admin_action",
+            severity: "high",
+            userId,
+            ip: clientIp,
+            action,
+            detail: { targetUserId: parsedBody.targetUserId, blocked: parsedBody.blocked },
+          });
+          return { status: 403, payload: { ok: false, error: "Permission denied" } };
+        }
+
+        const limited = await rateLimitGuard(`setblock:${userId}`, 30);
+        if (limited) return limited;
+
+        const targetUserId = typeof parsedBody.targetUserId === "string" ? parsedBody.targetUserId.trim() : "";
+        if (!targetUserId || targetUserId.length > 64 || !/^[A-Za-z0-9_-]+$/.test(targetUserId)) {
+          return { status: 400, payload: { ok: false, error: "Valid targetUserId required" } };
+        }
+        if (targetUserId === userId) {
+          return { status: 400, payload: { ok: false, code: "SELF_BLOCK_FORBIDDEN", error: "Cannot block/unblock yourself" } };
+        }
+        if (typeof parsedBody.blocked !== "boolean") {
+          return { status: 400, payload: { ok: false, error: "blocked must be a boolean" } };
+        }
+        const blocked = parsedBody.blocked;
+
+        let pbRes: Response;
+        try {
+          pbRes = await pbAdminRequest(
+            PB_URL,
+            `/api/collections/users/records/${encodeURIComponent(targetUserId)}`,
+            { method: "PATCH", body: JSON.stringify({ blocked }) }
+          );
+        } catch {
+          return { status: 502, payload: { ok: false, error: "Account service unavailable" } };
+        }
+        await pbRes.text().catch(() => "");
+        if (pbRes.status === 404) {
+          return { status: 404, payload: { ok: false, error: "Target user not found" } };
+        }
+        if (!pbRes.ok) {
+          return { status: 502, payload: { ok: false, error: "Failed to update block status" } };
+        }
+
+        await logSecurityEvent(PB_URL, {
+          eventType: blocked ? "admin_block" : "admin_unblock",
+          severity: blocked ? "high" : "medium",
+          userId,
+          ip: clientIp,
+          action,
+          detail: { targetUserId, blocked, staffLevel: staff.accessLevel },
+        });
+
+        return { status: 200, payload: { ok: true, blocked } };
+      });
+      return resultReply(res);
+    }
+
+    if (action === "security_logs") {
+      const res = await postOnly(async (): Promise<ActionResult> => {
+        const staff = await getStaffAccess(PB_URL, userId);
+        if (!staff.isOwner) {
+          await logSecurityEvent(PB_URL, {
+            eventType: "unauthorized_admin_action",
+            severity: "high",
+            userId,
+            ip: clientIp,
+            action,
+            detail: { scope: "security_logs" },
+          });
+          return { status: 403, payload: { ok: false, error: "Owner only" } };
+        }
+
+        await ensureSecurityLogsCollection(PB_URL);
+        const limit = Math.min(200, Math.max(1, toSafeInt(parsedBody.limit, 50)));
+        const params = new URLSearchParams();
+        params.set("sort", "-created");
+        params.set("perPage", String(limit));
+        const sev = typeof parsedBody.severity === "string" ? parsedBody.severity.trim() : "";
+        if (["info", "low", "medium", "high", "critical"].includes(sev)) {
+          params.set("filter", `severity="${sev}"`);
+        }
+
+        const logsRes = await pbAdminRequest(
+          PB_URL,
+          `/api/collections/securityLogs/records?${params.toString()}`
+        );
+        if (!logsRes.ok) {
+          await logsRes.text().catch(() => "");
+          return { status: 502, payload: { ok: false, error: "Could not load security logs" } };
+        }
+        const data = await logsRes.json().catch(() => ({}));
+        const items = Array.isArray(data?.items) ? data.items : [];
+        return { status: 200, payload: { ok: true, logs: items, totalItems: items.length } };
+      });
+      return resultReply(res);
+    }
+
+    if (action === "apply_security_rules") {
+      const res = await postOnly(async (): Promise<ActionResult> => {
+        const staff = await getStaffAccess(PB_URL, userId);
+        if (!staff.isOwner) {
+          await logSecurityEvent(PB_URL, {
+            eventType: "unauthorized_admin_action",
+            severity: "high",
+            userId,
+            ip: clientIp,
+            action,
+            detail: { scope: "apply_security_rules" },
+          });
+          return { status: 403, payload: { ok: false, error: "Owner only" } };
+        }
+
+        // 1) Snapshot current rules BEFORE changing anything (audit + rollback aid).
+        const snapshot: JsonRecord[] = [];
+        for (const name of Object.keys(HARDENED_PB_RULES)) {
+          try {
+            const r = await pbAdminRequest(PB_URL, `/api/collections/${encodeURIComponent(name)}`);
+            if (!r.ok) {
+              await r.text().catch(() => "");
+              snapshot.push({ name, found: false });
+              continue;
+            }
+            const col = await r.json();
+            if (isPlainObject(col)) {
+              const rulesOnly: JsonRecord = { name: col.name, id: col.id, found: true };
+              for (const rk of ["listRule", "viewRule", "createRule", "updateRule", "deleteRule", "manageRule"]) {
+                if (rk in col) rulesOnly[rk] = col[rk];
+              }
+              snapshot.push(rulesOnly);
+            }
+          } catch {
+            snapshot.push({ name, found: false, error: true });
+          }
+        }
+        await ensureSecurityLogsCollection(PB_URL, true);
+        await logSecurityEvent(PB_URL, {
+          eventType: "rules_snapshot",
+          severity: "info",
+          userId,
+          ip: clientIp,
+          action,
+          detail: { snapshot },
+        });
+
+        // 2) Ensure shop fields exist (append-only) and securityLogs collection exists.
+        await ensureSecurityLogsCollection(PB_URL, true);
+        await ensurePlayersShopFields(PB_URL, true);
+
+        // 3) Apply hardened rules to the four verified-safe collections only.
+        const applied: string[] = [];
+        const skipped: string[] = [];
+        const failed: JsonRecord[] = [];
+        for (const [name, rules] of Object.entries(HARDENED_PB_RULES)) {
+          try {
+            const getRes = await pbAdminRequest(PB_URL, `/api/collections/${encodeURIComponent(name)}`);
+            if (!getRes.ok) {
+              await getRes.text().catch(() => "");
+              skipped.push(name);
+              continue;
+            }
+            const col = await getRes.json();
+            if (!isPlainObject(col) || typeof col.id !== "string" || !col.id) {
+              skipped.push(name);
+              continue;
+            }
+            // Never include manageRule in PATCH body.
+            const rulePatch: JsonRecord = { ...rules };
+            const patchRes = await pbAdminRequest(PB_URL, `/api/collections/${col.id}`, {
+              method: "PATCH",
+              body: JSON.stringify(rulePatch),
+            });
+            await patchRes.text().catch(() => "");
+            if (patchRes.ok) {
+              applied.push(name);
+            } else {
+              failed.push({ name, status: patchRes.status });
+            }
+          } catch (err) {
+            failed.push({ name, error: (err as Error)?.message || "error" });
+          }
+        }
+
+        await logSecurityEvent(PB_URL, {
+          eventType: "apply_security_rules",
+          severity: "info",
+          userId,
+          ip: clientIp,
+          action,
+          detail: { applied, skipped, failed },
+        });
+
+        return {
+          status: failed.length === 0 ? 200 : 207,
+          payload: { ok: failed.length === 0, applied, skipped, failed, rules: HARDENED_PB_RULES },
+        };
+      });
+      return resultReply(res);
+    }
+
+    // ======================================================================
+    // Existing staff admin endpoints (search / status / ban / unban / block / unblock / logs)
+    // ======================================================================
+
+    const SUPABASE_URL = Deno.env.get("SUPABASE_URL");
+    const secretKeys = JSON.parse(Deno.env.get("SUPABASE_SECRET_KEYS") || "{}");
+    const SERVICE_KEY = secretKeys["default"];
+    if (!SUPABASE_URL || !SERVICE_KEY) {
+      return reply({ error: "Server configuration missing" }, 500);
+    }
+    const db = createClient(SUPABASE_URL, SERVICE_KEY);
+
+    // Verify staff access in PocketBase.
+    const filter = encodeURIComponent(`userId="${userId}" && active=true`);
+    const staffRes = await fetch(
+      `${PB_URL}/api/collections/adminAccess/records?filter=${filter}&perPage=1`,
+      { headers: { Authorization: freshToken } },
+    );
+
+    if (!staffRes.ok) return reply({ error: "Staff access check failed" }, 403);
+
+    const staffData = await staffRes.json();
+    const staff = staffData.items?.[0];
+
+    if (!staff || !["owner", "admin"].includes(staff.accessLevel)) {
+      return reply({ error: "Permission denied" }, 403);
+    }
+
+    const body: JsonRecord = req.method === "POST" ? parsedBody : {};
+    const playerCode = String(body.playerCode || "").trim();
+    const reason = String(body.reason || "").trim();
+    const isOwner = staff.accessLevel === "owner";
+    const managerId = userId;
+
+    // Search player securely.
+    if (action === "search") {
+      if (!/^WRT-[A-Z0-9]{8}$/.test(playerCode)) {
+        return reply({ error: "Invalid player code" }, 400);
+      }
+
+      let adminToken: string;
+      try {
+        adminToken = await getPbAdminToken(PB_URL);
+      } catch {
+        return reply({ error: "PocketBase authentication failed" }, 502);
+      }
+
+      const searchUrl = new URL(`${PB_URL}/api/collections/players/records`);
+      searchUrl.searchParams.set("filter", `playerId="${playerCode}"`);
+      searchUrl.searchParams.set("perPage", "1");
+
+      const playerRes = await fetch(searchUrl.toString(), {
+        headers: { Authorization: adminToken },
+      });
+
+      if (!playerRes.ok) {
+        return reply({ error: "Player search failed" }, 502);
+      }
+
+      const playerData = await playerRes.json();
+      const player = playerData.items?.[0];
+
+      if (!player) {
+        return reply({ found: false, message: "Player not found" }, 404);
+      }
+
+      return reply({
+        found: true,
+        player: {
+          playerId: player.playerId,
+          name: player.name || player.username || "بدون نام",
+        },
+      });
+    }
+
+    if (action === "status") {
+      if (!playerCode) return reply({ error: "playerCode required" }, 400);
+
+      const now = new Date().toISOString();
+      await db.from("bans")
+        .update({ active: false })
+        .eq("player_code", playerCode)
+        .eq("active", true)
+        .eq("permanent", false)
+        .lt("expires_at", Date.now());
+
+      const { data: bans, error } = await db.from("bans")
+        .select("*")
+        .eq("player_code", playerCode)
+        .eq("active", true)
+        .order("banned_at", { ascending: false })
+        .limit(1);
+
+      if (error) throw error;
+
+      const { data: blocks, error: blockError } = await db.from("account_blocks")
+        .select("*")
+        .eq("player_code", playerCode)
+        .eq("active", true)
+        .limit(1);
+
+      if (blockError) throw blockError;
+
+      return reply({
+        banned: !!bans?.length,
+        ban: bans?.[0] || null,
+        accountBlocked: !!blocks?.length,
+        block: blocks?.[0] || null,
+        checkedAt: now,
+      });
+    }
+
+    if (!playerCode) return reply({ error: "playerCode required" }, 400);
+
+    if (action === "ban") {
+      const allowed = [120, 1440, 4320, 10080, 20160, 43200];
+      const permanent = body.permanent === true;
+      const duration = Number(body.durationMinutes);
+
+      if (!permanent && !allowed.includes(duration)) {
+        return reply({ error: "Invalid ban duration" }, 400);
+      }
+
+      if (!reason) return reply({ error: "Reason required" }, 400);
+
+      const banId = "BAN-" + crypto.randomUUID().replaceAll("-", "").slice(0, 12).toUpperCase();
+      const now = new Date();
+
+      const { error } = await db.from("bans").insert({
+        ban_id: banId,
+        player_code: playerCode,
+        active: true,
+        permanent,
+        banned_at: now.toISOString(),
+        expires_at: permanent ? null : Date.now() + duration * 60000,
+        reason,
+        banned_by: managerId,
+      });
+
+      if (error) throw error;
+
+      await db.from("ban_logs").insert({
+        ban_id: banId,
+        player_code: playerCode,
+        manager_id: managerId,
+        action: "ban",
+        reason,
+        created_at: now.toISOString(),
+      });
+
+      return reply({ success: true, banId });
+    }
+
+    if (action === "unban") {
+      const banId = String(body.banId || "").trim();
+      if (!banId) return reply({ error: "banId required" }, 400);
+
+      const { data, error } = await db.from("bans")
+        .update({ active: false })
+        .eq("ban_id", banId)
+        .eq("player_code", playerCode)
+        .eq("active", true)
+        .select()
+        .maybeSingle();
+
+      if (error) throw error;
+      if (!data) return reply({ error: "Active ban not found" }, 404);
+
+      await db.from("ban_logs").insert({
+        ban_id: banId,
+        player_code: playerCode,
+        manager_id: managerId,
+        action: "unban",
+        reason: String(body.reason || ""),
+        created_at: new Date().toISOString(),
+      });
+
+      return reply({ success: true });
+    }
+
+    if (action === "block") {
+      if (!isOwner) return reply({ error: "Owner only" }, 403);
+      if (!reason) return reply({ error: "Reason required" }, 400);
+
+      const blockId = "BLK-" + crypto.randomUUID().replaceAll("-", "").slice(0, 12).toUpperCase();
+
+      const { error } = await db.from("account_blocks").insert({
+        block_id: blockId,
+        player_code: playerCode,
+        active: true,
+        blocked_at: new Date().toISOString(),
+        reason,
+        blocked_by: managerId,
+      });
+
+      if (error) throw error;
+      return reply({ success: true, blockId });
+    }
+
+    if (action === "unblock") {
+      if (!isOwner) return reply({ error: "Owner only" }, 403);
+      const blockId = String(body.blockId || "").trim();
+      if (!blockId) return reply({ error: "blockId required" }, 400);
+
+      const { data, error } = await db.from("account_blocks")
+        .update({ active: false })
+        .eq("block_id", blockId)
+        .eq("player_code", playerCode)
+        .eq("active", true)
+        .select()
+        .maybeSingle();
+
+      if (error) throw error;
+      if (!data) return reply({ error: "Active block not found" }, 404);
+      return reply({ success: true });
+    }
+
+    if (action === "logs") {
+      if (!isOwner) return reply({ error: "Owner only" }, 403);
+
+      const { data, error } = await db.from("ban_logs")
+        .select("*")
+        .order("created_at", { ascending: false })
+        .limit(100);
+
+      if (error) throw error;
+      return reply({ logs: data });
+    }
+
+    return reply({ error: "Unknown endpoint" }, 404);
+  } catch (error) {
+    console.error(error);
+    return reply({ error: "Internal server error" }, 500);
+  }
+});
