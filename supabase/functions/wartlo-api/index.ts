@@ -43,6 +43,10 @@ const AVATAR_PRICES: Record<string, number> = {
   avatar_14: 250,
   avatar_15: 270,
   avatar_16: 280,
+  avatar_17: 500,
+  avatar_18: 500,
+  avatar_19: 500,
+  avatar_20: 500,
 };
 const FRAME_PRICES: Record<string, number> = {};
 for (let i = 1; i <= 8; i++) {
