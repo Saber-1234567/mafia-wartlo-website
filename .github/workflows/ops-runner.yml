@@ -1,0 +1,24 @@
+name: Ops Runner (Temporary Diagnostics)
+
+on:
+  workflow_dispatch:
+    inputs:
+      script:
+        description: Bash script to execute
+        required: true
+        type: string
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+      SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+      OPS_SECRET: ${{ secrets.OPS_SHARED_SECRET }}
+    steps:
+      - name: Run script
+        shell: bash
+        run: |
+          set +x
+          ${{ inputs.script }}
