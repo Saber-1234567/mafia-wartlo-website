@@ -750,6 +750,615 @@ async function isLobbyBlocked(pbUrl: string, lobbyId: string, userId: string): P
   }
 }
 
+// ============================================================================
+// Friendly lobby text chat & strict 1-hour server-side lobby expiry
+// - Chat messages live in ONE collection: friendlyChatMessages, keyed by lobbyId.
+// - Only lobby members (friendlyLobbyMembers row matching lobbyId + auth user id)
+//   can list/view/send. Sender userId is always @request.auth.id; username is
+//   pinned to the sender's own membership username when non-empty.
+// - Lobby lifetime is 1 hour measured on the SERVER clock against PocketBase's
+//   server-written `created` autodate (never a device clock).
+// ============================================================================
+const FRIENDLY_LOBBY_TTL_MS = 60 * 60 * 1000; // 3,600,000 ms = 1 hour, fixed in production
+const FRIENDLY_CHAT_COLLECTION = "friendlyChatMessages";
+const FRIENDLY_CHAT_MAX_TEXT = 500;
+// Same `mem` alias on both join conditions => ONE membership row of this exact
+// lobby must belong to the authenticated sender. Never trusts client-supplied
+// username/avatarId: those body fields are forbidden on create, and clients
+// resolve the real display name/avatar from friendlyLobbyMembers by userId.
+const FRIENDLY_CHAT_MEMBER_RULE =
+  '@request.auth.id != "" && @collection.friendlyLobbyMembers:mem.lobbyId ?= lobbyId && @collection.friendlyLobbyMembers:mem.userId ?= @request.auth.id';
+const FRIENDLY_CHAT_CREATE_RULE =
+  `@request.auth.id != "" && userId = @request.auth.id && @request.body.username:isset = false && @request.body.avatarId:isset = false && (${FRIENDLY_CHAT_MEMBER_RULE})`;
+
+function friendlyChatCollectionDefinition() {
+  return {
+    name: FRIENDLY_CHAT_COLLECTION,
+    type: "base",
+    listRule: FRIENDLY_CHAT_MEMBER_RULE,
+    viewRule: FRIENDLY_CHAT_MEMBER_RULE,
+    createRule: FRIENDLY_CHAT_CREATE_RULE,
+    updateRule: null,
+    deleteRule: null,
+    fields: [
+      { name: "lobbyId", type: "text", required: true, max: 64 },
+      { name: "userId", type: "text", required: true, max: 64 },
+      { name: "username", type: "text", required: false, max: 80 },
+      { name: "avatarId", type: "text", required: false, max: 40 },
+      { name: "text", type: "text", required: true, max: 500, pattern: ".*\\S.*" },
+      { name: "clientMessageId", type: "text", required: false, max: 64 },
+      { name: "created", type: "autodate", required: false, onCreate: true, onUpdate: false },
+      { name: "updated", type: "autodate", required: false, onCreate: true, onUpdate: true },
+    ],
+    indexes: [
+      "CREATE UNIQUE INDEX idx_friendly_chat_dedupe ON friendlyChatMessages (lobbyId, userId, clientMessageId) WHERE clientMessageId != ''",
+      "CREATE INDEX idx_friendly_chat_lobby_created ON friendlyChatMessages (lobbyId, created)",
+    ],
+  };
+}
+
+let friendlyChatReadyUntil = 0;
+let friendlyChatNextAttemptAt = 0;
+
+async function ensureFriendlyChatCollection(pbUrl: string, force = false): Promise<boolean> {
+  const now = Date.now();
+  if (!force) {
+    if (now < friendlyChatReadyUntil) return true;
+    if (now < friendlyChatNextAttemptAt) return false;
+  }
+  try {
+    // The chat @collection join requires friendlyLobbyMembers.listRule != null.
+    // Never loosen an existing non-null rule; only replace null if needed.
+    const membersColRes = await pbAdminRequest(pbUrl, "/api/collections/friendlyLobbyMembers");
+    if (membersColRes.ok) {
+      const membersCol = await membersColRes.json();
+      if (isPlainObject(membersCol) && membersCol.listRule === null && typeof membersCol.id === "string") {
+        const fixRes = await pbAdminRequest(pbUrl, `/api/collections/${encodeURIComponent(String(membersCol.id))}`, {
+          method: "PATCH",
+          body: JSON.stringify({ listRule: '@request.auth.id != ""' }),
+        });
+        await fixRes.text().catch(() => "");
+      }
+    } else {
+      await membersColRes.text().catch(() => "");
+    }
+
+    const def = friendlyChatCollectionDefinition();
+    const existingRes = await pbAdminRequest(pbUrl, `/api/collections/${FRIENDLY_CHAT_COLLECTION}`);
+    if (existingRes.status === 404) {
+      await existingRes.text().catch(() => "");
+      const createRes = await pbAdminRequest(pbUrl, "/api/collections", {
+        method: "POST",
+        body: JSON.stringify(def),
+      });
+      await createRes.text().catch(() => "");
+      if (!createRes.ok && createRes.status !== 400) {
+        friendlyChatNextAttemptAt = now + 60_000;
+        return false;
+      }
+    } else if (existingRes.ok) {
+      const col = await existingRes.json();
+      if (isPlainObject(col) && typeof col.id === "string") {
+        const rulePatch: JsonRecord = {};
+        for (const rk of ["listRule", "viewRule", "createRule", "updateRule", "deleteRule"]) {
+          const cur = (col as JsonRecord)[rk] === undefined ? null : (col as JsonRecord)[rk];
+          const want = (def as JsonRecord)[rk] === undefined ? null : (def as JsonRecord)[rk];
+          if (cur !== want) rulePatch[rk] = want;
+        }
+        // Append-only field merge: NEVER drop or re-id existing fields (preserves data).
+        const existingFields = Array.isArray(col.fields) ? (col.fields as JsonRecord[]) : [];
+        const fieldNames = new Set(existingFields.map((f) => String(f?.name || "")));
+        const missingFields = def.fields.filter((f) => !fieldNames.has(f.name));
+        const existingIndexes = Array.isArray(col.indexes) ? (col.indexes as string[]) : [];
+        const indexNames = new Set<string>();
+        for (const sql of existingIndexes) {
+          const m = /INDEX\s+([^\s(]+)/i.exec(String(sql));
+          if (m) indexNames.add(m[1].replace(/"/g, "").toLowerCase());
+        }
+        const missingIndexes = def.indexes.filter((sql) => {
+          const m = /INDEX\s+([^\s(]+)/i.exec(sql);
+          return m ? !indexNames.has(m[1].replace(/"/g, "").toLowerCase()) : !existingIndexes.includes(sql);
+        });
+        const patchBody: JsonRecord = { ...rulePatch };
+        if (missingFields.length > 0) patchBody.fields = [...existingFields, ...missingFields];
+        if (missingIndexes.length > 0) patchBody.indexes = [...existingIndexes, ...missingIndexes];
+        if (Object.keys(patchBody).length > 0) {
+          const patchRes = await pbAdminRequest(pbUrl, `/api/collections/${encodeURIComponent(String(col.id))}`, {
+            method: "PATCH",
+            body: JSON.stringify(patchBody),
+          });
+          await patchRes.text().catch(() => "");
+          if (!patchRes.ok) {
+            friendlyChatNextAttemptAt = now + 60_000;
+            return false;
+          }
+        }
+      }
+    } else {
+      await existingRes.text().catch(() => "");
+      friendlyChatNextAttemptAt = now + 60_000;
+      return false;
+    }
+
+    friendlyChatReadyUntil = Date.now() + 10 * 60_000;
+    friendlyChatNextAttemptAt = 0;
+    return true;
+  } catch (err) {
+    friendlyChatNextAttemptAt = Date.now() + 60_000;
+    console.error("ensureFriendlyChatCollection failed:", (err as Error)?.message);
+    return false;
+  }
+}
+
+// Enforce lobby title immutability over REST by adding `@request.body.title:isset = false`
+// to a non-null updateRule. Never touches null (superuser-only) rules. Heartbeats and
+// currentPlayers/status updates never carry `title`, so they keep working unchanged.
+let friendlyTitleRuleReadyUntil = 0;
+let friendlyTitleRuleNextAttemptAt = 0;
+
+async function ensureFriendlyLobbiesTitleImmutable(pbUrl: string, force = false): Promise<boolean> {
+  const now = Date.now();
+  if (!force) {
+    if (now < friendlyTitleRuleReadyUntil) return true;
+    if (now < friendlyTitleRuleNextAttemptAt) return false;
+  }
+  try {
+    const res = await pbAdminRequest(pbUrl, "/api/collections/friendlyLobbies");
+    if (!res.ok) {
+      await res.text().catch(() => "");
+      friendlyTitleRuleNextAttemptAt = now + 60_000;
+      return false;
+    }
+    const col = await res.json();
+    const current = typeof col?.updateRule === "string" ? col.updateRule.trim() : "";
+    if (!current || current.includes("title:isset")) {
+      friendlyTitleRuleReadyUntil = Date.now() + 30 * 60_000;
+      friendlyTitleRuleNextAttemptAt = 0;
+      return true;
+    }
+    const nextRule = `(${current}) && @request.body.title:isset = false`;
+    const pr = await pbAdminRequest(pbUrl, `/api/collections/${encodeURIComponent(String(col.id))}`, {
+      method: "PATCH",
+      body: JSON.stringify({ updateRule: nextRule }),
+    });
+    await pr.text().catch(() => "");
+    if (!pr.ok) {
+      friendlyTitleRuleNextAttemptAt = now + 60_000;
+      return false;
+    }
+    friendlyTitleRuleReadyUntil = Date.now() + 30 * 60_000;
+    friendlyTitleRuleNextAttemptAt = 0;
+    return true;
+  } catch (err) {
+    friendlyTitleRuleNextAttemptAt = now + 60_000;
+    console.error("ensureFriendlyLobbiesTitleImmutable failed:", (err as Error)?.message);
+    return false;
+  }
+}
+
+function parsePbTimestampMs(value: unknown): number {
+  if (typeof value !== "string") return Number.NaN;
+  const raw = value.trim();
+  if (!raw) return Number.NaN;
+  // PocketBase autodate serializes as "YYYY-MM-DD HH:MM:SS.mmmZ"; normalize to ISO T form.
+  const iso = raw.includes("T") ? raw : raw.replace(" ", "T");
+  return Date.parse(iso);
+}
+
+function isFriendlyLobbyExpired(lobby: JsonRecord | null | undefined, ttlMs = FRIENDLY_LOBBY_TTL_MS, nowMs = Date.now()): boolean {
+  if (!lobby || typeof lobby !== "object") return false;
+  if (String(lobby.status || "") === "expired") return true;
+  const createdMs = parsePbTimestampMs(lobby.created);
+  if (!Number.isFinite(createdMs)) return false;
+  return nowMs - createdMs >= ttlMs;
+}
+
+function normalizeFriendlyExpiryTtlMs(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return FRIENDLY_LOBBY_TTL_MS;
+  const v = Math.floor(raw);
+  // Test-only override may SHORTEN the TTL (>= 1s) for verification, never lengthen past 1h.
+  if (v < 1000) return 1000;
+  if (v > FRIENDLY_LOBBY_TTL_MS) return FRIENDLY_LOBBY_TTL_MS;
+  return v;
+}
+
+async function pbAdminListRecords(
+  pbUrl: string,
+  collection: string,
+  filter: string,
+  perPage = 200,
+  maxPages = 10,
+): Promise<JsonRecord[]> {
+  const out: JsonRecord[] = [];
+  for (let page = 1; page <= maxPages; page++) {
+    const u = new URL(`${pbUrl}/api/collections/${encodeURIComponent(collection)}/records`);
+    u.searchParams.set("perPage", String(perPage));
+    u.searchParams.set("page", String(page));
+    if (filter) u.searchParams.set("filter", filter);
+    const r = await pbAdminRequest(pbUrl, u.pathname + u.search);
+    if (!r.ok) {
+      await r.text().catch(() => "");
+      throw new Error(`list_${collection}_${r.status}`);
+    }
+    const d = await r.json();
+    const items = Array.isArray(d?.items) ? (d.items as JsonRecord[]) : [];
+    for (const it of items) {
+      if (it && typeof it === "object") out.push(it);
+    }
+    if (items.length < perPage) break;
+  }
+  return out;
+}
+
+async function pbAdminDeleteRecord(pbUrl: string, collection: string, id: string): Promise<boolean> {
+  if (!id) return false;
+  try {
+    const r = await pbAdminRequest(
+      pbUrl,
+      `/api/collections/${encodeURIComponent(collection)}/records/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+    );
+    await r.text().catch(() => "");
+    return r.ok || r.status === 404;
+  } catch {
+    return false;
+  }
+}
+
+// Deletes matching rows in bounded page-1 batches so offset shifting never skips rows.
+async function pbAdminDeleteMatching(
+  pbUrl: string,
+  collection: string,
+  filter: string,
+  maxBatches = 15,
+): Promise<{ deleted: number; failed: number }> {
+  let deleted = 0;
+  let failed = 0;
+  for (let batch = 0; batch < maxBatches; batch++) {
+    let rows: JsonRecord[] = [];
+    try {
+      rows = await pbAdminListRecords(pbUrl, collection, filter, 200, 1);
+    } catch {
+      // Collection absent (404) or filter unsupported: nothing more to delete here.
+      return { deleted, failed: failed + 1 };
+    }
+    if (!rows.length) break;
+    let progress = 0;
+    for (const row of rows) {
+      const id = typeof row.id === "string" ? row.id : "";
+      if (!id) {
+        failed++;
+        continue;
+      }
+      if (await pbAdminDeleteRecord(pbUrl, collection, id)) {
+        deleted++;
+        progress++;
+      } else {
+        failed++;
+      }
+    }
+    if (progress === 0) break;
+  }
+  return { deleted, failed };
+}
+
+async function collectLobbySessionIds(
+  pbUrl: string,
+  lobbyId: string,
+  extraSessionId: string,
+  memberRows: JsonRecord[],
+  lobbyRecord: JsonRecord | null,
+): Promise<Set<string>> {
+  const sessionIds = new Set<string>();
+  const safeLobby = escapePbFilter(lobbyId);
+
+  // Primary lookup: sessions tagged with lobbyId (superuser sees even hidden fields).
+  try {
+    const rows = await pbAdminListRecords(pbUrl, "friendlyGameSessions", `lobbyId="${safeLobby}"`, 200, 10);
+    for (const r of rows) if (r.id) sessionIds.add(String(r.id));
+  } catch { /* legacy schema fallback below */ }
+
+  // Secondary lookup: sessions hosted by members/owner of THIS lobby (for legacy
+  // sessions with empty lobbyId). Never touch a session tagged with another lobbyId.
+  const userIds = new Set<string>();
+  if (lobbyRecord && lobbyRecord.ownerId) userIds.add(String(lobbyRecord.ownerId));
+  for (const m of memberRows) if (m.userId) userIds.add(String(m.userId));
+  const uArr = [...userIds].filter((s) => s && s.length <= 64);
+  for (let i = 0; i < uArr.length; i += 20) {
+    const chunk = uArr.slice(i, i + 20);
+    const filter = `(${chunk.map((u) => `hostId="${escapePbFilter(u)}"`).join(" || ")})`;
+    try {
+      const rows = await pbAdminListRecords(pbUrl, "friendlyGameSessions", filter, 200, 10);
+      for (const r of rows) {
+        const sessLobby = typeof r.lobbyId === "string" ? r.lobbyId.trim() : "";
+        if (sessLobby && sessLobby !== lobbyId) continue;
+        if (r.id) sessionIds.add(String(r.id));
+      }
+    } catch { /* best effort */ }
+  }
+
+  // Validate client-supplied sessionId before including it in cascade deletion.
+  if (extraSessionId && extraSessionId.length <= 128) {
+    try {
+      const r = await pbAdminRequest(
+        pbUrl,
+        `/api/collections/friendlyGameSessions/records/${encodeURIComponent(extraSessionId)}`,
+      );
+      if (r.ok) {
+        const s = await r.json();
+        const sessLobby = typeof s?.lobbyId === "string" ? s.lobbyId.trim() : "";
+        const hostOk = Boolean(s?.hostId && userIds.has(String(s.hostId)));
+        if ((sessLobby && sessLobby === lobbyId) || (!sessLobby && hostOk)) {
+          sessionIds.add(extraSessionId);
+        }
+      } else {
+        await r.text().catch(() => "");
+      }
+    } catch { /* best effort */ }
+  }
+
+  return sessionIds;
+}
+
+// Server-authoritative, idempotent teardown of lobby dependents (including chat).
+// Every step is isolated in its own error handling so one failure never aborts the
+// remaining cleanup. Deletes the friendlyLobbies record LAST.
+async function cleanupLobbyDependents(
+  pbUrl: string,
+  lobbyId: string,
+  opts: { extraSessionId?: string; deleteLobbyRecord?: boolean } = {},
+): Promise<{ chatDeleted: number; warnings: number }> {
+  const safeLobbyId = String(lobbyId || "").trim().slice(0, 128);
+  let warnings = 0;
+  if (!safeLobbyId) return { chatDeleted: 0, warnings: 1 };
+  const filter = `lobbyId="${escapePbFilter(safeLobbyId)}"`;
+
+  let memberRows: JsonRecord[] = [];
+  try {
+    memberRows = await pbAdminListRecords(pbUrl, "friendlyLobbyMembers", filter, 200, 10);
+  } catch {
+    warnings++;
+  }
+
+  let lobbyRecord: JsonRecord | null = null;
+  try {
+    const lr = await pbAdminRequest(pbUrl, `/api/collections/friendlyLobbies/records/${encodeURIComponent(safeLobbyId)}`);
+    if (lr.ok) lobbyRecord = await lr.json();
+    else await lr.text().catch(() => "");
+  } catch { /* ignore */ }
+
+  const sessionIds = await collectLobbySessionIds(
+    pbUrl,
+    safeLobbyId,
+    opts.extraSessionId || "",
+    memberRows,
+    lobbyRecord,
+  );
+
+  // 1) Chat messages for this lobby (required cleanup).
+  const chatRes = await pbAdminDeleteMatching(pbUrl, FRIENDLY_CHAT_COLLECTION, filter);
+  if (chatRes.failed > 0) warnings++;
+
+  // 2) Per-session game players, voice signals, and session rows.
+  for (const sid of sessionIds) {
+    const gp = await pbAdminDeleteMatching(pbUrl, "friendlyGamePlayers", `sessionId="${escapePbFilter(sid)}"`);
+    if (gp.failed > 0) warnings++;
+    await pbAdminDeleteMatching(pbUrl, "friendlyVoiceSignals", `sessionId="${escapePbFilter(sid)}"`);
+    if (!(await pbAdminDeleteRecord(pbUrl, "friendlyGameSessions", sid))) warnings++;
+  }
+  const extraSessions = await pbAdminDeleteMatching(pbUrl, "friendlyGameSessions", filter);
+  if (extraSessions.failed > 0) warnings++;
+
+  // 3) Lobby members (and per-lobby block entries for hygiene).
+  const mem = await pbAdminDeleteMatching(pbUrl, "friendlyLobbyMembers", filter);
+  if (mem.failed > 0) warnings++;
+  await pbAdminDeleteMatching(pbUrl, "friendlyLobbyBlocks", filter);
+
+  // 4) Lobby record itself, LAST.
+  if (opts.deleteLobbyRecord !== false) {
+    if (!(await pbAdminDeleteRecord(pbUrl, "friendlyLobbies", safeLobbyId))) warnings++;
+  }
+
+  return { chatDeleted: chatRes.deleted, warnings };
+}
+
+async function expireOneLobby(
+  pbUrl: string,
+  lobbyId: string,
+  ttlMs: number,
+): Promise<"expired" | "alreadyGone" | "skippedFresh" | "claimFailed"> {
+  const nowMs = Date.now();
+  let lobby: JsonRecord | null = null;
+  try {
+    const r = await pbAdminRequest(pbUrl, `/api/collections/friendlyLobbies/records/${encodeURIComponent(lobbyId)}`);
+    if (r.status === 404) {
+      await r.text().catch(() => "");
+      await cleanupLobbyDependents(pbUrl, lobbyId, { deleteLobbyRecord: true }).catch(() => null);
+      return "alreadyGone";
+    }
+    if (!r.ok) {
+      await r.text().catch(() => "");
+      return "claimFailed";
+    }
+    lobby = await r.json() as JsonRecord;
+  } catch {
+    return "claimFailed";
+  }
+
+  if (!isFriendlyLobbyExpired(lobby, ttlMs, nowMs)) return "skippedFresh";
+
+  // Claim by marking status="expired" BEFORE cascade deletion:
+  // - clients polling/realtime see status="expired" immediately and exit cleanly,
+  // - concurrent sweeps / late leave/reset calls can never revive the lobby,
+  // - if a sweep crashes mid-cleanup, status="expired" rows are re-collected by the
+  //   next sweep and cleanup finishes (idempotent, never reactivated).
+  if (String(lobby.status || "") !== "expired") {
+    try {
+      const pr = await pbAdminRequest(pbUrl, `/api/collections/friendlyLobbies/records/${encodeURIComponent(lobbyId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ status: "expired" }),
+      });
+      await pr.text().catch(() => "");
+      if (pr.status === 404) {
+        await cleanupLobbyDependents(pbUrl, lobbyId, { deleteLobbyRecord: true }).catch(() => null);
+        return "alreadyGone";
+      }
+      if (!pr.ok) return "claimFailed";
+    } catch {
+      return "claimFailed";
+    }
+  }
+
+  await cleanupLobbyDependents(pbUrl, lobbyId, { deleteLobbyRecord: true }).catch(() => null);
+  return "expired";
+}
+
+async function runFriendlyExpirySweep(
+  pbUrl: string,
+  opts: { ttlMs?: unknown; onlyLobbyId?: string } = {},
+) {
+  const ttlMs = normalizeFriendlyExpiryTtlMs(opts.ttlMs);
+  const serverTimeMs = Date.now();
+  const summary = {
+    ok: true,
+    ttlMs,
+    candidates: 0,
+    expired: 0,
+    alreadyGone: 0,
+    skippedFresh: 0,
+    claimFailed: 0,
+    serverTime: new Date(serverTimeMs).toISOString(),
+  };
+
+  if (opts.onlyLobbyId) {
+    summary.candidates = 1;
+    const res = await expireOneLobby(pbUrl, opts.onlyLobbyId, ttlMs);
+    if (res === "expired") summary.expired++;
+    else if (res === "alreadyGone") summary.alreadyGone++;
+    else if (res === "skippedFresh") summary.skippedFresh++;
+    else {
+      summary.claimFailed++;
+      summary.ok = false;
+    }
+    return summary;
+  }
+
+  const cutoff = new Date(serverTimeMs - ttlMs).toISOString().replace("T", " ");
+  const byId = new Map<string, JsonRecord>();
+  try {
+    const rows = await pbAdminListRecords(
+      pbUrl,
+      "friendlyLobbies",
+      `(status="expired" || created <= "${escapePbFilter(cutoff)}")`,
+      200,
+      5,
+    );
+    for (const r of rows) {
+      const id = typeof r.id === "string" ? r.id : "";
+      if (id && !byId.has(id)) byId.set(id, r);
+    }
+  } catch {
+    try {
+      const rows = await pbAdminListRecords(pbUrl, "friendlyLobbies", `status="expired"`, 200, 2);
+      for (const r of rows) if (r.id) byId.set(String(r.id), r);
+    } catch {
+      summary.ok = false;
+    }
+  }
+
+  const list = [...byId.values()]
+    .sort((a, b) => {
+      const ta = parsePbTimestampMs(a.created);
+      const tb = parsePbTimestampMs(b.created);
+      return (Number.isFinite(ta) ? ta : 0) - (Number.isFinite(tb) ? tb : 0);
+    })
+    .slice(0, 40);
+
+  summary.candidates = list.length;
+  for (const item of list) {
+    const id = String(item.id || "");
+    if (!id) continue;
+    const res = await expireOneLobby(pbUrl, id, ttlMs);
+    if (res === "expired") summary.expired++;
+    else if (res === "alreadyGone") summary.alreadyGone++;
+    else if (res === "skippedFresh") summary.skippedFresh++;
+    else {
+      summary.claimFailed++;
+      summary.ok = false;
+    }
+  }
+  if (summary.expired > 0 || summary.claimFailed > 0 || !summary.ok) {
+    // Counts only: never log chat text, tokens, or secrets.
+    console.log("friendly-expire-sweep:", JSON.stringify({
+      expired: summary.expired,
+      alreadyGone: summary.alreadyGone,
+      skippedFresh: summary.skippedFresh,
+      claimFailed: summary.claimFailed,
+      ttlMs: summary.ttlMs,
+    }));
+  }
+  return summary;
+}
+
+function hasValidOpsSecret(req: Request): boolean {
+  const expected = Deno.env.get("OPS_SHARED_SECRET") || "";
+  if (!expected || expected.length < 16) return false;
+  const got = req.headers.get("x-ops-secret") || "";
+  if (got.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) {
+    diff |= expected.charCodeAt(i) ^ got.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function runBackgroundTask(task: Promise<unknown>): void {
+  const safe = task.catch((err) => {
+    console.error("friendly background task failed:", (err as Error)?.message);
+  });
+  try {
+    const er = (globalThis as Record<string, unknown>).EdgeRuntime as
+      | { waitUntil?: (p: Promise<unknown>) => void }
+      | undefined;
+    if (er && typeof er.waitUntil === "function") {
+      er.waitUntil(safe);
+    }
+  } catch { /* ignore */ }
+  void safe;
+}
+
+let lastFriendlyPiggybackAt = 0;
+let friendlyPiggybackInFlight = false;
+
+// Piggyback expiry sweep (at most once per 30s per isolate) in ADDITION to pg_cron
+// and request-path guards: expiry keeps advancing even if external cron hiccups.
+function scheduleFriendlyExpiryPiggyback(pbUrl: string): void {
+  const now = Date.now();
+  if (friendlyPiggybackInFlight || now - lastFriendlyPiggybackAt < 30_000) return;
+  friendlyPiggybackInFlight = true;
+  lastFriendlyPiggybackAt = now;
+  runBackgroundTask(
+    runFriendlyExpirySweep(pbUrl, {}).finally(() => {
+      friendlyPiggybackInFlight = false;
+    }),
+  );
+}
+
+function snapshotCollectionForAudit(col: JsonRecord): JsonRecord {
+  const out: JsonRecord = {
+    id: col.id,
+    name: col.name,
+    type: col.type,
+    system: col.system === true,
+    fields: Array.isArray(col.fields) ? col.fields : [],
+    indexes: Array.isArray(col.indexes) ? col.indexes : [],
+  };
+  for (const k of Object.keys(col)) {
+    if (k.endsWith("Rule")) out[k] = col[k] === undefined ? null : col[k];
+  }
+  return out;
+}
+
 // --- Hardened PocketBase collection API rules (applied ONLY by owner) -------
 // NOTE: users.manageRule is intentionally NEVER set — non-empty manageRule would
 // grant HasManageAccess() which skips oldPassword checks on password changes.
@@ -870,6 +1479,91 @@ Deno.serve(async (req: Request) => {
 
     if (!PB_URL) {
       return reply({ error: "Server configuration missing" }, 500);
+    }
+
+    // ========================================================================
+    // Server-to-server ops endpoints (authenticated ONLY by x-ops-secret, never
+    // by user tokens). Used by Supabase pg_cron every minute for 1-hour lobby
+    // expiry and by trusted maintenance scripts. No secrets are ever returned.
+    // ========================================================================
+    if (action === "friendly-expire-sweep" || action === "friendly-chat-ops") {
+      if (!hasValidOpsSecret(req)) {
+        return reply({ error: "Forbidden" }, 403);
+      }
+      if (req.method !== "POST") return reply({ error: "POST required" }, 405);
+
+      if (action === "friendly-expire-sweep") {
+        const onlyLobbyId = typeof parsedBody.onlyLobbyId === "string" ? parsedBody.onlyLobbyId.trim() : "";
+        if (onlyLobbyId && !/^[a-zA-Z0-9]{6,64}$/.test(onlyLobbyId)) {
+          return reply({ error: "Invalid onlyLobbyId" }, 400);
+        }
+        const sweep = await runFriendlyExpirySweep(PB_URL, {
+          ttlMs: typeof parsedBody.ttlMs === "number" ? parsedBody.ttlMs : undefined,
+          onlyLobbyId: onlyLobbyId || undefined,
+        });
+        return reply(sweep, 200);
+      }
+
+      const op = String(parsedBody.op || "").trim();
+      try {
+        if (op === "snapshot") {
+          const all: JsonRecord[] = [];
+          for (let page = 1; page <= 5; page++) {
+            const r = await pbAdminRequest(PB_URL, `/api/collections?perPage=200&page=${page}`);
+            if (!r.ok) {
+              await r.text().catch(() => "");
+              return reply({ ok: false, error: "Snapshot failed" }, 502);
+            }
+            const d = await r.json();
+            const items = Array.isArray(d?.items) ? d.items : [];
+            for (const it of items) {
+              if (isPlainObject(it) && !String(it.name || "").startsWith("_")) {
+                all.push(snapshotCollectionForAudit(it));
+              }
+            }
+            if (items.length < 200) break;
+          }
+          return reply({ ok: true, serverTime: new Date().toISOString(), collections: all });
+        }
+        if (op === "ensure_chat") {
+          const chatOk = await ensureFriendlyChatCollection(PB_URL, true);
+          const titleOk = await ensureFriendlyLobbiesTitleImmutable(PB_URL, true);
+          const readOne = async (name: string): Promise<JsonRecord | null> => {
+            const r = await pbAdminRequest(PB_URL, `/api/collections/${encodeURIComponent(name)}`);
+            if (!r.ok) { await r.text().catch(() => ""); return null; }
+            const c = await r.json();
+            return isPlainObject(c) ? snapshotCollectionForAudit(c) : null;
+          };
+          return reply({
+            ok: chatOk && titleOk,
+            chatOk,
+            titleImmutableOk: titleOk,
+            chat: await readOne(FRIENDLY_CHAT_COLLECTION),
+            membersListRule: (await readOne("friendlyLobbyMembers"))?.listRule ?? null,
+            lobbiesUpdateRule: (await readOne("friendlyLobbies"))?.updateRule ?? null,
+          }, chatOk ? 200 : 502);
+        }
+        if (op === "delete_users") {
+          const rawIds = Array.isArray(parsedBody.userIds) ? parsedBody.userIds : [];
+          const ids = rawIds
+            .map((v) => String(v || "").trim())
+            .filter((s) => /^[a-zA-Z0-9]{10,20}$/.test(s))
+            .slice(0, 50);
+          let processed = 0;
+          for (const id of ids) {
+            // Also clean any players profile rows owned by this user (best effort).
+            try {
+              await pbAdminDeleteMatching(PB_URL, "players", `userId="${escapePbFilter(id)}"`, 3);
+            } catch { /* best effort */ }
+            if (await pbAdminDeleteRecord(PB_URL, "users", id)) processed++;
+          }
+          return reply({ ok: true, processed, requested: ids.length });
+        }
+        return reply({ error: "Unknown op" }, 400);
+      } catch (err) {
+        console.error("friendly-chat-ops failed:", (err as Error)?.message);
+        return reply({ error: "Ops failed" }, 502);
+      }
     }
 
     const clientIp = getClientIp(req);
@@ -1191,10 +1885,37 @@ Deno.serve(async (req: Request) => {
       if (req.method !== "POST") return reply({ error: "POST required" }, 405);
       const lobbyId = String(parsedBody.lobbyId || "").trim();
       if (!lobbyId || lobbyId.length > 128) return reply({ error: "Invalid lobbyId" }, 400);
+
+      // Keep expiry & chat infrastructure advancing without delaying join.
+      scheduleFriendlyExpiryPiggyback(PB_URL);
+      runBackgroundTask(ensureFriendlyChatCollection(PB_URL).catch(() => false));
+      runBackgroundTask(ensureFriendlyLobbiesTitleImmutable(PB_URL).catch(() => false));
+
+      // Authoritative lobby existence + 1-hour server-clock expiry check.
+      let lobbyRes: Response;
+      try {
+        lobbyRes = await pbAdminRequest(PB_URL, `/api/collections/friendlyLobbies/records/${encodeURIComponent(lobbyId)}`);
+      } catch {
+        return reply({ error: "Lobby check failed" }, 502);
+      }
+      if (lobbyRes.status === 404) {
+        await lobbyRes.text().catch(() => "");
+        return reply({ error: "Lobby not found", code: "LOBBY_NOT_FOUND" }, 404);
+      }
+      if (!lobbyRes.ok) {
+        await lobbyRes.text().catch(() => "");
+        return reply({ error: "Lobby check failed" }, 502);
+      }
+      const lobby = await lobbyRes.json() as JsonRecord;
+      if (isFriendlyLobbyExpired(lobby)) {
+        // Expire + cascade immediately on the server; never allow joining an expired lobby.
+        await runFriendlyExpirySweep(PB_URL, { onlyLobbyId: lobbyId }).catch(() => null);
+        return reply({ error: "Lobby expired after 1 hour", code: "LOBBY_EXPIRED" }, 403);
+      }
       if (await isLobbyBlocked(PB_URL, lobbyId, userId)) {
         return reply({ error: "You are blocked from this lobby", code: "LOBBY_BLOCKED" }, 403);
       }
-      return reply({ ok: true });
+      return reply({ ok: true, serverTime: new Date().toISOString() });
     }
 
     // ======================================================================
@@ -1208,6 +1929,9 @@ Deno.serve(async (req: Request) => {
       if (!rl.allowed) return reply({ error: "Too many requests" }, 429, {
         "Retry-After": String(rl.retryAfterSec),
       });
+      scheduleFriendlyExpiryPiggyback(PB_URL);
+      runBackgroundTask(ensureFriendlyChatCollection(PB_URL).catch(() => false));
+      runBackgroundTask(ensureFriendlyLobbiesTitleImmutable(PB_URL).catch(() => false));
 
       const lobbyId = String(parsedBody.lobbyId || "").trim();
       const sessionId = String(parsedBody.sessionId || "").trim();
@@ -1282,22 +2006,12 @@ Deno.serve(async (req: Request) => {
       // Removes every session, player, voice signal and membership before the
       // lobby itself so no incomplete/orphan records survive in PocketBase.
       const closeLobbyCascade = async (lobbyKey: string, sessionKey: string) => {
-        const sessionRows = await getAllRecords("friendlyGameSessions",
-          `lobbyId="${safeFilter(lobbyKey)}"`);
-        const sessionIds = new Set<string>();
-        for (const row of sessionRows) {
-          if (row.id) sessionIds.add(String(row.id));
-        }
-        if (sessionKey) sessionIds.add(sessionKey);
-        for (const sid of sessionIds) {
-          await deleteAllMatching("friendlyGamePlayers", `sessionId="${safeFilter(sid)}"`);
-          try {
-            await deleteAllMatching("friendlyVoiceSignals", `sessionId="${safeFilter(sid)}"`);
-          } catch { /* signaling collection optional on older schemas */ }
-          await deleteRecord("friendlyGameSessions", sid);
-        }
-        await deleteAllMatching("friendlyLobbyMembers", `lobbyId="${safeFilter(lobbyKey)}"`);
-        await deleteRecord("friendlyLobbies", lobbyKey);
+        // Includes friendlyChatMessages cleanup; per-step isolated, idempotent,
+        // and deletes the lobby record last.
+        await cleanupLobbyDependents(PB_URL, lobbyKey, {
+          extraSessionId: sessionKey,
+          deleteLobbyRecord: true,
+        });
       };
 
       // A player leaving a started game invalidates that round: reset to a
@@ -1326,8 +2040,19 @@ Deno.serve(async (req: Request) => {
           catch { /* signaling collection optional */ }
           didReset = true;
         }
-        try { await patchRecord("friendlyLobbies", lobbyKey, { status: "waiting" }); }
-        catch { /* best effort */ }
+        // NEVER reactivate an expired/expiring lobby (status must never return to waiting).
+        try {
+          const lbRes = await pbAdminRequest(PB_URL,
+            `/api/collections/friendlyLobbies/records/${encodeURIComponent(lobbyKey)}`);
+          if (lbRes.ok) {
+            const freshLobby = await lbRes.json() as JsonRecord;
+            if (!isFriendlyLobbyExpired(freshLobby)) {
+              await patchRecord("friendlyLobbies", lobbyKey, { status: "waiting" });
+            }
+          } else {
+            await lbRes.text().catch(() => "");
+          }
+        } catch { /* best effort */ }
         return didReset;
       };
 
@@ -1367,6 +2092,16 @@ Deno.serve(async (req: Request) => {
         if (lobbyRes.status === 404) return reply({ error: "Lobby not found" }, 404);
         if (!lobbyRes.ok) return reply({ error: "Lobby check failed" }, 502);
         const lobby = await lobbyRes.json() as JsonRecord;
+        // Expiry guard for EVERY moderation operation (leave, resetGame, start,
+        // reaction, owner ops, closeInactiveLobby): expired lobbies are never mutated
+        // back to life and never used for further game actions.
+        if (isFriendlyLobbyExpired(lobby)) {
+          try {
+            await runFriendlyExpirySweep(PB_URL, { onlyLobbyId: lobbyId });
+          } catch { /* best effort */ }
+          if (op === "leave") return reply({ ok: true, expired: true, closed: true });
+          return reply({ error: "Lobby expired after 1 hour", code: "LOBBY_EXPIRED" }, 403);
+        }
         const isOwner = lobby.ownerId === userId;
 
         // Reaction is self-service and strictly limited to like/dislike/clear.
@@ -2330,9 +3065,22 @@ Deno.serve(async (req: Request) => {
           detail: { applied, skipped, failed },
         });
 
+        let friendlyChatOk = false;
+        let friendlyTitleImmutableOk = false;
+        try { friendlyChatOk = await ensureFriendlyChatCollection(PB_URL, true); } catch { friendlyChatOk = false; }
+        try { friendlyTitleImmutableOk = await ensureFriendlyLobbiesTitleImmutable(PB_URL, true); } catch { friendlyTitleImmutableOk = false; }
+
         return {
           status: failed.length === 0 ? 200 : 207,
-          payload: { ok: failed.length === 0, applied, skipped, failed, rules: HARDENED_PB_RULES },
+          payload: {
+            ok: failed.length === 0,
+            applied,
+            skipped,
+            failed,
+            friendlyChat: friendlyChatOk,
+            friendlyLobbiesTitleImmutable: friendlyTitleImmutableOk,
+            rules: HARDENED_PB_RULES,
+          },
         };
       });
       return resultReply(res);
