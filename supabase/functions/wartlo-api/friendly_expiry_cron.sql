@@ -1,6 +1,8 @@
 -- MAFIA WARTLO: strict 1-hour friendly-lobby expiry scheduler
 -- Compatible with the existing Supabase Edge Function + PostgreSQL infra.
--- Run in Supabase Dashboard -> SQL Editor (owner only).
+-- Already provisioned on the live project: Vault secret `wartlo_ops_shared_secret`
+-- and cron job `mafia-wartlo-friendly-expire-sweep` (* * * * *). Only re-run this
+-- file in Supabase Dashboard -> SQL Editor (owner only) when re-provisioning.
 --
 -- Prerequisites (set in Supabase Dashboard -> Edge Functions -> wartlo-api -> Secrets):
 --   OPS_SHARED_SECRET = <a random secret >= 16 chars>
