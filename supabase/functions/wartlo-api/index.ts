@@ -910,13 +910,22 @@ async function ensureFriendlyLobbiesTitleImmutable(pbUrl: string, force = false)
       return false;
     }
     const col = await res.json();
-    const current = typeof col?.updateRule === "string" ? col.updateRule.trim() : "";
-    if (!current || current.includes("title:isset")) {
+    // null = superuser-only (already immutable); "" = public update (MUST be
+    // restricted); non-empty expression = append the title guard to it.
+    if (col?.updateRule === null) {
       friendlyTitleRuleReadyUntil = Date.now() + 30 * 60_000;
       friendlyTitleRuleNextAttemptAt = 0;
       return true;
     }
-    const nextRule = `(${current}) && @request.body.title:isset = false`;
+    const current = typeof col?.updateRule === "string" ? col.updateRule.trim() : "";
+    if (current.includes("title:isset")) {
+      friendlyTitleRuleReadyUntil = Date.now() + 30 * 60_000;
+      friendlyTitleRuleNextAttemptAt = 0;
+      return true;
+    }
+    const nextRule = current
+      ? `(${current}) && @request.body.title:isset = false`
+      : '@request.body.title:isset = false';
     const pr = await pbAdminRequest(pbUrl, `/api/collections/${encodeURIComponent(String(col.id))}`, {
       method: "PATCH",
       body: JSON.stringify({ updateRule: nextRule }),
