@@ -682,6 +682,74 @@ function formatPlayerOwnershipResult(
   };
 }
 
+// --- friendlyLobbyBlocks collection (superuser-only; never client-editable) ---
+let friendlyBlocksReadyUntil = 0;
+let friendlyBlocksNextAttemptAt = 0;
+
+function friendlyBlocksCollectionDefinition() {
+  return {
+    name: "friendlyLobbyBlocks",
+    type: "base",
+    listRule: null,
+    viewRule: null,
+    createRule: null,
+    updateRule: null,
+    deleteRule: null,
+    fields: [
+      { id: "custom_lobbyId", name: "lobbyId", type: "text", required: true, max: 128 },
+      { id: "custom_userId", name: "userId", type: "text", required: true, max: 128 },
+      { id: "custom_created", name: "created", type: "autodate", required: false, onCreate: true, onUpdate: false },
+    ],
+    indexes: ["CREATE UNIQUE INDEX idx_friendly_block ON friendlyLobbyBlocks (lobbyId, userId)"],
+  };
+}
+
+async function ensureFriendlyBlocksCollection(pbUrl: string): Promise<boolean> {
+  const now = Date.now();
+  if (now < friendlyBlocksReadyUntil) return true;
+  if (now < friendlyBlocksNextAttemptAt) return false;
+  try {
+    const existing = await pbAdminRequest(pbUrl, "/api/collections/friendlyLobbyBlocks");
+    await existing.text().catch(() => "");
+    if (existing.ok) {
+      friendlyBlocksReadyUntil = now + 30 * 60_000;
+      friendlyBlocksNextAttemptAt = 0;
+      return true;
+    }
+    const createRes = await pbAdminRequest(pbUrl, "/api/collections", {
+      method: "POST",
+      body: JSON.stringify(friendlyBlocksCollectionDefinition()),
+    });
+    await createRes.text().catch(() => "");
+    if (createRes.ok || createRes.status === 400) {
+      friendlyBlocksReadyUntil = now + 30 * 60_000;
+      friendlyBlocksNextAttemptAt = 0;
+      return true;
+    }
+    friendlyBlocksNextAttemptAt = now + 60_000;
+    return false;
+  } catch (err) {
+    friendlyBlocksNextAttemptAt = now + 60_000;
+    console.error("ensureFriendlyBlocksCollection failed:", (err as Error)?.message);
+    return false;
+  }
+}
+
+async function isLobbyBlocked(pbUrl: string, lobbyId: string, userId: string): Promise<boolean> {
+  if (!lobbyId || !userId) return false;
+  const url = new URL(`${pbUrl}/api/collections/friendlyLobbyBlocks/records`);
+  url.searchParams.set("filter", `lobbyId="${escapePbFilter(lobbyId)}" && userId="${escapePbFilter(userId)}"`);
+  url.searchParams.set("perPage", "1");
+  try {
+    const r = await pbAdminRequest(pbUrl, url.pathname + url.search);
+    if (!r.ok) return false;
+    const data = await r.json();
+    return Array.isArray(data.items) && data.items.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 // --- Hardened PocketBase collection API rules (applied ONLY by owner) -------
 // NOTE: users.manageRule is intentionally NEVER set — non-empty manageRule would
 // grant HasManageAccess() which skips oldPassword checks on password changes.
@@ -853,20 +921,21 @@ Deno.serve(async (req: Request) => {
         signal: stageSignal(5000),
       });
     } catch {
-      return reply({ error: "Authentication service temporarily unavailable" }, 502);
+      console.error("voice-ice stage=auth_refresh fetch failed");
+      return reply({ error: "Authentication service temporarily unavailable", code: "AUTH_UNAVAILABLE" }, 502);
     }
     if (authRes.status === 401 || authRes.status === 403) {
       return reply({ error: "Invalid session" }, 401);
     }
     if (!authRes.ok) {
       console.error("PocketBase auth-refresh failed:", authRes.status);
-      return reply({ error: "Authentication service temporarily unavailable" }, 502);
+      return reply({ error: "Authentication service temporarily unavailable", code: "AUTH_UNAVAILABLE" }, 502);
     }
     let authData: { record?: { id?: string; blocked?: boolean }; token?: string };
     try {
       authData = await authRes.json();
     } catch {
-      return reply({ error: "Authentication service returned invalid data" }, 502);
+      return reply({ error: "Authentication service returned invalid data", code: "AUTH_UNAVAILABLE" }, 502);
     }
     const userId = authData?.record?.id;
     const freshToken: string = typeof authData.token === "string" && authData.token
@@ -981,6 +1050,10 @@ Deno.serve(async (req: Request) => {
       if (!sessionId || sessionId.length > 128) {
         return reply({ error: "Valid sessionId required" }, 400);
       }
+      const redact = (text: string, key: string) => text
+        .replaceAll(key, "[REDACTED]")
+        .replace(/apiKey=[^&\s]*/gi, "apiKey=[REDACTED]")
+        .slice(0, 1000);
 
       // Membership is checked strictly for the authenticated user in this
       // sessionId, using the fresh token returned by auth-refresh.
@@ -994,29 +1067,45 @@ Deno.serve(async (req: Request) => {
           headers: { Authorization: freshToken },
           signal: stageSignal(5000),
         });
-      } catch {
-        return reply({ error: "Room membership check temporarily unavailable" }, 502);
+      } catch (e) {
+        console.error("voice-ice stage=membership fetch failed:", e instanceof Error ? e.name : "error");
+        return reply({ error: "Room membership check temporarily unavailable", code: "MEMBERSHIP_UNAVAILABLE" }, 502);
       }
       if (memberRes.status === 401 || memberRes.status === 403) {
-        return reply({ error: "Room membership check denied" }, 403);
+        return reply({ error: "Room membership check denied", code: "MEMBERSHIP_DENIED" }, 403);
       }
       if (!memberRes.ok) {
-        console.error("Friendly room membership check failed:", memberRes.status);
-        return reply({ error: "Room membership check failed" }, 502);
+        console.error("voice-ice stage=membership failed status=", memberRes.status);
+        return reply({ error: "Room membership check failed", code: "MEMBERSHIP_UNAVAILABLE" }, 502);
       }
 
       let memberData: { items?: unknown[] };
       try {
         memberData = await memberRes.json();
       } catch {
-        return reply({ error: "Room membership check failed" }, 502);
+        return reply({ error: "Room membership check failed", code: "MEMBERSHIP_UNAVAILABLE" }, 502);
       }
       if (!Array.isArray(memberData?.items) || memberData.items.length === 0) {
-        return reply({ error: "You are not a member of this friendly room" }, 403);
+        return reply({ error: "You are not a member of this friendly room", code: "NOT_ROOM_MEMBER" }, 403);
       }
+
+      try {
+        const sessRes = await fetch(
+          `${PB_URL}/api/collections/friendlyGameSessions/records/${encodeURIComponent(sessionId)}`,
+          { headers: { Authorization: freshToken }, signal: stageSignal(4000) }
+        );
+        if (sessRes.ok) {
+          const sess = await sessRes.json();
+          const lobbyId = typeof sess?.lobbyId === "string" ? sess.lobbyId : "";
+          if (await isLobbyBlocked(PB_URL, lobbyId, userId)) {
+            return reply({ error: "You are blocked from this lobby", code: "LOBBY_BLOCKED" }, 403);
+          }
+        }
+      } catch { /* membership above is still authoritative */ }
 
       const meteredCredentialApiKey = Deno.env.get("METERED_CREDENTIAL_API_KEY");
       if (!meteredCredentialApiKey) {
+        console.error("voice-ice stage=turn_config failed: METERED_CREDENTIAL_API_KEY is not set");
         return reply({ error: "TURN service is not configured", code: "TURN_NOT_CONFIGURED" }, 503);
       }
 
@@ -1028,30 +1117,29 @@ Deno.serve(async (req: Request) => {
           headers: { Accept: "application/json" },
           signal: stageSignal(8000),
         });
-      } catch {
-        return reply({ error: "TURN credentials temporarily unavailable" }, 502);
+      } catch (e) {
+        console.error("voice-ice stage=metered_credentials fetch failed:", e instanceof Error ? e.name : "error");
+        return reply({ error: "TURN credentials temporarily unavailable", code: "TURN_UPSTREAM_UNAVAILABLE" }, 502);
       }
       if (!meteredRes.ok) {
         const meteredErrorText = await meteredRes.text();
-        const safeMeteredErrorText = meteredErrorText
-          .replaceAll(meteredCredentialApiKey, "[REDACTED]")
-          .replace(/apiKey=[^&\s]*/gi, "apiKey=[REDACTED]")
-          .slice(0, 1000);
-        console.error("Metered TURN credential request failed:", {
+        const safeMeteredErrorText = redact(meteredErrorText, meteredCredentialApiKey);
+        console.error("voice-ice stage=metered_credentials request failed:", {
           status: meteredRes.status,
           response: safeMeteredErrorText,
         });
         if (meteredRes.status === 401 || meteredRes.status === 403) {
           return reply({ error: "TURN credential key rejected", code: "TURN_KEY_REJECTED" }, 503);
         }
-        return reply({ error: "TURN credentials temporarily unavailable" }, 502);
+        return reply({ error: "TURN credentials temporarily unavailable", code: "TURN_UPSTREAM_UNAVAILABLE" }, 502);
       }
 
       let rawServers: unknown;
       try {
         rawServers = await meteredRes.json();
       } catch {
-        return reply({ error: "Metered returned an invalid ICE server list" }, 502);
+        console.error("voice-ice stage=metered_credentials response was not valid JSON");
+        return reply({ error: "Metered returned an invalid ICE server list", code: "TURN_INVALID_RESPONSE" }, 502);
       }
 
       // Normalize to the contract expected by FriendlyVoiceManager:
@@ -1078,8 +1166,12 @@ Deno.serve(async (req: Request) => {
         }
         normalized.push(entry);
       }
-      if (!normalized.some((server) => server.urls.some((u) => /^(turn|turns):/i.test(u)))) {
-        return reply({ error: "Metered returned an invalid ICE server list" }, 502);
+      // The client requires an authenticated TURN/turns entry before it
+      // declares TURN healthy; never forward a STUN-only response as success.
+      if (!normalized.some((server) => server.username && server.credential
+        && server.urls.some((u) => /^(turn|turns):/i.test(u)))) {
+        console.error("voice-ice stage=metered_credentials response had no authenticated TURN server");
+        return reply({ error: "Metered returned an invalid ICE server list", code: "TURN_INVALID_RESPONSE" }, 502);
       }
 
       // No TTL is guessed. Only an explicit upstream Cache-Control max-age is
@@ -1093,6 +1185,401 @@ Deno.serve(async (req: Request) => {
       }
 
       return reply({ iceServers: normalized });
+    }
+
+    if (action === "friendly-can-join") {
+      if (req.method !== "POST") return reply({ error: "POST required" }, 405);
+      const lobbyId = String(parsedBody.lobbyId || "").trim();
+      if (!lobbyId || lobbyId.length > 128) return reply({ error: "Invalid lobbyId" }, 400);
+      if (await isLobbyBlocked(PB_URL, lobbyId, userId)) {
+        return reply({ error: "You are blocked from this lobby", code: "LOBBY_BLOCKED" }, 403);
+      }
+      return reply({ ok: true });
+    }
+
+    // ======================================================================
+    // MAFIA WARTLO: server-authoritative friendly lobby management & reactions.
+    // Owner checks are made against the stored lobby record using a trusted
+    // admin token, never against client-supplied owner flags.
+    // ======================================================================
+    if (action === "friendly-moderate") {
+      if (req.method !== "POST") return reply({ error: "POST required" }, 405);
+      const rl = checkRateLimit(`friendly-mod:${userId}`, 120);
+      if (!rl.allowed) return reply({ error: "Too many requests" }, 429, {
+        "Retry-After": String(rl.retryAfterSec),
+      });
+
+      const lobbyId = String(parsedBody.lobbyId || "").trim();
+      const sessionId = String(parsedBody.sessionId || "").trim();
+      const op = String(parsedBody.op || "").trim();
+      const targetUserId = String(parsedBody.targetUserId || "").trim();
+      const value = String(parsedBody.value || "").trim();
+      const clientPlayerCode = String(parsedBody.playerCode || "").trim();
+      if (!lobbyId || lobbyId.length > 128 || !op) {
+        return reply({ error: "Invalid moderation request" }, 400);
+      }
+      // playerCode must be the real WRT-XXXXXXXX code of the authenticated
+      // account, never a client-chosen or empty value. Derive authoritatively
+      // from the user's players record / PocketBase user id and reject forgeries.
+      let authoritativePlayerCode = `WRT-${userId.substring(0, 8).toUpperCase()}`;
+      try {
+        const codeRes = await pbAdminRequest(PB_URL,
+          `/api/collections/players/records?filter=${encodeURIComponent(`userId="${escapePbFilter(userId)}"`)}&perPage=1`);
+        if (codeRes.ok) {
+          const codeData = await codeRes.json();
+          const storedCode = String(codeData?.items?.[0]?.playerId || "").trim();
+          if (/^WRT-[A-Z0-9]{8}$/.test(storedCode)) authoritativePlayerCode = storedCode;
+        } else {
+          await codeRes.text().catch(() => "");
+        }
+      } catch { /* deterministic derivation above remains authoritative */ }
+      if (clientPlayerCode && clientPlayerCode !== authoritativePlayerCode) {
+        return reply({ error: "Invalid playerCode" }, 403);
+      }
+
+      const safeFilter = (v: string) => escapePbFilter(v.slice(0, 128));
+      const getRecords = async (collection: string, filter: string, page = 1) => {
+        const u = new URL(`${PB_URL}/api/collections/${collection}/records`);
+        u.searchParams.set("filter", filter);
+        u.searchParams.set("perPage", "200");
+        if (page > 1) u.searchParams.set("page", String(page));
+        const r = await pbAdminRequest(PB_URL, u.pathname + u.search);
+        if (!r.ok) throw new Error(`fetch ${collection}:${r.status}`);
+        const d = await r.json();
+        return Array.isArray(d.items) ? d.items : [];
+      };
+      const getAllRecords = async (collection: string, filter: string): Promise<JsonRecord[]> => {
+        const all: JsonRecord[] = [];
+        for (let page = 1; page <= 10; page++) {
+          const rows = await getRecords(collection, filter, page);
+          for (const row of rows) {
+            if (row && typeof row === "object") all.push(row as JsonRecord);
+          }
+          if (rows.length < 200) break;
+        }
+        return all;
+      };
+      const deleteAllMatching = async (collection: string, filter: string) => {
+        const rows = await getAllRecords(collection, filter);
+        for (const row of rows) await deleteRecord(collection, String(row.id));
+        return rows.length;
+      };
+      const patchRecord = async (collection: string, id: string, body: JsonRecord) => {
+        const r = await pbAdminRequest(PB_URL, `/api/collections/${collection}/records/${encodeURIComponent(id)}`, {
+          method: "PATCH", body: JSON.stringify(body),
+        });
+        if (!r.ok) throw new Error(`patch ${collection}:${r.status}`);
+        return await r.json();
+      };
+      const deleteRecord = async (collection: string, id: string) => {
+        const r = await pbAdminRequest(PB_URL, `/api/collections/${collection}/records/${encodeURIComponent(id)}`, {
+          method: "DELETE",
+        });
+        if (!r.ok && r.status !== 404) throw new Error(`delete ${collection}:${r.status}`);
+      };
+
+      // Server-authoritative, idempotent teardown of an entire friendly lobby.
+      // Removes every session, player, voice signal and membership before the
+      // lobby itself so no incomplete/orphan records survive in PocketBase.
+      const closeLobbyCascade = async (lobbyKey: string, sessionKey: string) => {
+        const sessionRows = await getAllRecords("friendlyGameSessions",
+          `lobbyId="${safeFilter(lobbyKey)}"`);
+        const sessionIds = new Set<string>();
+        for (const row of sessionRows) {
+          if (row.id) sessionIds.add(String(row.id));
+        }
+        if (sessionKey) sessionIds.add(sessionKey);
+        for (const sid of sessionIds) {
+          await deleteAllMatching("friendlyGamePlayers", `sessionId="${safeFilter(sid)}"`);
+          try {
+            await deleteAllMatching("friendlyVoiceSignals", `sessionId="${safeFilter(sid)}"`);
+          } catch { /* signaling collection optional on older schemas */ }
+          await deleteRecord("friendlyGameSessions", sid);
+        }
+        await deleteAllMatching("friendlyLobbyMembers", `lobbyId="${safeFilter(lobbyKey)}"`);
+        await deleteRecord("friendlyLobbies", lobbyKey);
+      };
+
+      // A player leaving a started game invalidates that round: reset to a
+      // completely fresh waiting room (no started flag, ready/voice/reaction
+      // state, or stale voice signals) so no remaining player is stuck.
+      const resetStartedSessions = async (lobbyKey: string): Promise<boolean> => {
+        const sessions = await getAllRecords("friendlyGameSessions",
+          `lobbyId="${safeFilter(lobbyKey)}"`);
+        let didReset = false;
+        for (const sess of sessions) {
+          if (sess.started !== true) continue;
+          const sid = String(sess.id || "");
+          if (!sid) continue;
+          await patchRecord("friendlyGameSessions", sid, { started: false });
+          try { await patchRecord("friendlyGameSessions", sid, { phase: "waiting", round: 0 }); }
+          catch { /* older schemas may not carry phase/round */ }
+          const players = await getAllRecords("friendlyGamePlayers",
+            `sessionId="${safeFilter(sid)}"`);
+          for (const p of players) {
+            const fresh: JsonRecord = { ready: false, voiceActive: false };
+            if ("reaction" in p) fresh.reaction = "";
+            try { await patchRecord("friendlyGamePlayers", String(p.id), fresh); }
+            catch { /* keep sweeping remaining players */ }
+          }
+          try { await deleteAllMatching("friendlyVoiceSignals", `sessionId="${safeFilter(sid)}"`); }
+          catch { /* signaling collection optional */ }
+          didReset = true;
+        }
+        try { await patchRecord("friendlyLobbies", lobbyKey, { status: "waiting" }); }
+        catch { /* best effort */ }
+        return didReset;
+      };
+
+      // Every reaction is visible for exactly 3 seconds for all players.
+      // Expiry uses the server-written reactionAt timestamp, never a device
+      // clock, and only clears reaction/reactionAt (never player records).
+      const REACTION_TTL_MS = 3000;
+      const reactionAgeMs = (record: JsonRecord): number => {
+        const raw = String(record?.reactionAt || "").trim();
+        if (!raw) return Number.POSITIVE_INFINITY;
+        const parsed = Date.parse(raw);
+        if (!Number.isFinite(parsed)) return Number.POSITIVE_INFINITY;
+        return Math.max(0, Date.now() - parsed);
+      };
+      const expireSessionReactions = async (sessionKey: string): Promise<number> => {
+        const rows = await getRecords("friendlyGamePlayers",
+          `sessionId="${safeFilter(sessionKey)}"`);
+        let cleared = 0;
+        for (const row of rows) {
+          if (!row || typeof row !== "object") continue;
+          const item = row as JsonRecord;
+          if (item.reaction !== "like" && item.reaction !== "dislike") continue;
+          if (reactionAgeMs(item) < REACTION_TTL_MS) continue;
+          // Only clear the reaction field: other player data and schema-typed
+          // timestamp fields are left untouched.
+          try {
+            await patchRecord("friendlyGamePlayers", String(item.id), { reaction: "" });
+            cleared++;
+          } catch { /* skip one stale record, keep sweeping the rest */ }
+        }
+        return cleared;
+      };
+
+      try {
+        const lobbyRes = await pbAdminRequest(PB_URL,
+          `/api/collections/friendlyLobbies/records/${encodeURIComponent(lobbyId)}`);
+        if (lobbyRes.status === 404) return reply({ error: "Lobby not found" }, 404);
+        if (!lobbyRes.ok) return reply({ error: "Lobby check failed" }, 502);
+        const lobby = await lobbyRes.json() as JsonRecord;
+        const isOwner = lobby.ownerId === userId;
+
+        // Reaction is self-service and strictly limited to like/dislike/clear.
+        if (op === "reaction") {
+          if (value !== "like" && value !== "dislike" && value !== "") {
+            return reply({ error: "Invalid reaction" }, 400);
+          }
+          if (await isLobbyBlocked(PB_URL, lobbyId, userId)) {
+            return reply({ error: "You are blocked from this lobby" }, 403);
+          }
+          const players = await getRecords("friendlyGamePlayers",
+            `sessionId="${safeFilter(sessionId)}" && userId="${safeFilter(userId)}"`);
+          if (!players.length) return reply({ error: "Not a room member" }, 403);
+          // Enforce the same 3000ms window on the server so rapid taps from
+          // any device cannot stack or re-post a reaction. Only an active
+          // reaction starts the window; a cleared reaction never blocks play.
+          const mine = players[0] as JsonRecord;
+          const activeReaction = mine.reaction === "like" || mine.reaction === "dislike";
+          if (activeReaction && reactionAgeMs(mine) < REACTION_TTL_MS) {
+            return reply({ error: "Reaction is still active", code: "REACTION_COOLDOWN" }, 429);
+          }
+          // Idempotent sweep keeps every member's device synchronized through
+          // PocketBase realtime without touching any other player field.
+          try { await expireSessionReactions(sessionId); } catch { /* best effort */ }
+          const reactionPatch: JsonRecord = {
+            reaction: value,
+            reactionAt: new Date().toISOString(),
+          };
+          // Include the account's real playerCode when the collection carries
+          // it (required by updated PocketBase / deployed API schemas).
+          if ("playerCode" in players[0]) {
+            reactionPatch.playerCode = authoritativePlayerCode;
+          }
+          try {
+            await patchRecord("friendlyGamePlayers", String(players[0].id), reactionPatch);
+          } catch {
+            // Backward compatible with older collection schemas.
+            await patchRecord("friendlyGamePlayers", String(players[0].id), { reaction: value });
+          }
+          return reply({ ok: true, reaction: value });
+        }
+
+        // Idempotent reaction expiry sweep: any room member may trigger it
+        // when their independent 3-second local timer elapses.
+        if (op === "reaction-expire") {
+          const mine = await getRecords("friendlyGamePlayers",
+            `sessionId="${safeFilter(sessionId)}" && userId="${safeFilter(userId)}"`);
+          if (!mine.length) return reply({ error: "Not a room member" }, 403);
+          const cleared = await expireSessionReactions(sessionId);
+          return reply({ ok: true, cleared });
+        }
+
+        // Authoritative, idempotent leave. Owner departure dissolves the whole
+        // lobby for every member; a regular player's departure removes only
+        // their own records and resets a started game to a fresh state.
+        if (op === "leave") {
+          const myMembers = await getRecords("friendlyLobbyMembers",
+            `lobbyId="${safeFilter(lobbyId)}" && userId="${safeFilter(userId)}"`);
+          const myPlayers = sessionId
+            ? await getRecords("friendlyGamePlayers",
+                `sessionId="${safeFilter(sessionId)}" && userId="${safeFilter(userId)}"`)
+            : [];
+          if (!myMembers.length && !myPlayers.length) {
+            return reply({ ok: true, alreadyLeft: true });
+          }
+          if (isOwner) {
+            await closeLobbyCascade(lobbyId, sessionId);
+            return reply({ ok: true, closed: true });
+          }
+          await deleteAllMatching("friendlyLobbyMembers",
+            `lobbyId="${safeFilter(lobbyId)}" && userId="${safeFilter(userId)}"`);
+          if (sessionId) {
+            await deleteAllMatching("friendlyGamePlayers",
+              `sessionId="${safeFilter(sessionId)}" && userId="${safeFilter(userId)}"`);
+            try {
+              await deleteAllMatching("friendlyVoiceSignals",
+                `sessionId="${safeFilter(sessionId)}" && (fromUserId="${safeFilter(userId)}" || toUserId="${safeFilter(userId)}")`);
+            } catch { /* signaling collection optional */ }
+          }
+          const remaining = await getRecords("friendlyLobbyMembers",
+            `lobbyId="${safeFilter(lobbyId)}"`);
+          try {
+            await patchRecord("friendlyLobbies", lobbyId, { currentPlayers: remaining.length });
+          } catch { /* best-effort count sync */ }
+          const reset = await resetStartedSessions(lobbyId);
+          return reply({ ok: true, reset });
+        }
+
+        // Remaining members close an orphaned lobby only after the server
+        // confirms the owner's heartbeat/updated timestamp really expired.
+        if (op === "closeInactiveLobby") {
+          const mine = await getRecords("friendlyLobbyMembers",
+            `lobbyId="${safeFilter(lobbyId)}" && userId="${safeFilter(userId)}"`);
+          if (!mine.length) {
+            return reply({ error: "Not a lobby member", code: "NOT_ROOM_MEMBER" }, 403);
+          }
+          let latestSeen = Date.parse(String(lobby.updated || "")) || 0;
+          const ownerId = String(lobby.ownerId || "");
+          if (ownerId) {
+            const ownerRows = await getRecords("friendlyLobbyMembers",
+              `lobbyId="${safeFilter(lobbyId)}" && userId="${safeFilter(ownerId)}"`);
+            for (const row of ownerRows) {
+              latestSeen = Math.max(latestSeen,
+                Date.parse(String(row.updated || "")) || 0,
+                Date.parse(String(row.lastHeartbeat || "")) || 0);
+            }
+          }
+          if (latestSeen <= 0 || (Date.now() - latestSeen) <= 15000) {
+            return reply({ error: "Lobby owner is still active", code: "OWNER_STILL_ACTIVE" }, 409);
+          }
+          await closeLobbyCascade(lobbyId, sessionId);
+          return reply({ ok: true, closed: true });
+        }
+
+        if (!isOwner) {
+          return reply({ error: "Only the lobby owner may perform this action" }, 403);
+        }
+
+        if (op === "observer") {
+          if (!targetUserId || (value !== "observer1" && value !== "observer2" && value !== "player")) {
+            return reply({ error: "Invalid observer request" }, 400);
+          }
+          const members = await getRecords("friendlyLobbyMembers", `lobbyId="${safeFilter(lobbyId)}"`);
+          const target = members.find((m) => m.userId === targetUserId);
+          if (!target) return reply({ error: "Member not found" }, 404);
+          if (value.startsWith("observer")) {
+            for (const m of members) {
+              if (m.role === value && m.id !== target.id) {
+                await patchRecord("friendlyLobbyMembers", String(m.id), { role: "player" });
+              }
+            }
+          }
+          await patchRecord("friendlyLobbyMembers", String(target.id), { role: value });
+          return reply({ ok: true });
+        }
+
+        if (op === "kick" || op === "block") {
+          if (!targetUserId || targetUserId === userId) {
+            return reply({ error: "Invalid target" }, 400);
+          }
+          const members = await getRecords("friendlyLobbyMembers", `lobbyId="${safeFilter(lobbyId)}"`);
+          const target = members.find((m) => m.userId === targetUserId);
+          if (target) {
+            if (op === "block") {
+              await patchRecord("friendlyLobbyMembers", String(target.id), { role: "blocked" });
+            }
+            await deleteRecord("friendlyLobbyMembers", String(target.id));
+          }
+          if (op === "block" && await ensureFriendlyBlocksCollection(PB_URL)) {
+            const blockUrl = new URL(`${PB_URL}/api/collections/friendlyLobbyBlocks/records`);
+            const blockRes = await pbAdminRequest(PB_URL, blockUrl.pathname, {
+              method: "POST",
+              body: JSON.stringify({ lobbyId, userId: targetUserId }),
+            });
+            if (!blockRes.ok && blockRes.status !== 400) {
+              await blockRes.text().catch(() => "");
+              return reply({ error: "Could not persist block" }, 502);
+            }
+            await blockRes.text().catch(() => "");
+          }
+          if (sessionId) {
+            const players = await getRecords("friendlyGamePlayers",
+              `sessionId="${safeFilter(sessionId)}" && userId="${safeFilter(targetUserId)}"`);
+            for (const p of players) await deleteRecord("friendlyGamePlayers", String(p.id));
+          }
+          const remaining = await getRecords("friendlyLobbyMembers", `lobbyId="${safeFilter(lobbyId)}"`);
+          await patchRecord("friendlyLobbies", lobbyId, { currentPlayers: remaining.length });
+          return reply({ ok: true });
+        }
+
+        if (op === "transferOwnership") {
+          if (!targetUserId || targetUserId === userId) {
+            return reply({ error: "Invalid target" }, 400);
+          }
+          const members = await getRecords("friendlyLobbyMembers", `lobbyId="${safeFilter(lobbyId)}"`);
+          if (!members.some((m) => m.userId === targetUserId)) {
+            return reply({ error: "Target is not a lobby member" }, 404);
+          }
+          await patchRecord("friendlyLobbies", lobbyId, { ownerId: targetUserId, ownerName: value.slice(0, 100) });
+          if (sessionId) {
+            const sessions = await getRecords("friendlyGameSessions", `id="${safeFilter(sessionId)}"`);
+            if (sessions.length) {
+              await patchRecord("friendlyGameSessions", sessionId, { hostId: targetUserId });
+            }
+          }
+          return reply({ ok: true });
+        }
+
+        if (op === "start") {
+          if (sessionId) {
+            const sessions = await getRecords("friendlyGameSessions", `id="${safeFilter(sessionId)}"`);
+            if (!sessions.length) return reply({ error: "Session not found" }, 404);
+            await patchRecord("friendlyGameSessions", sessionId, { started: true });
+          }
+          await patchRecord("friendlyLobbies", lobbyId, { status: "playing" });
+          return reply({ ok: true });
+        }
+
+        if (op === "closeLobby") {
+          await closeLobbyCascade(lobbyId, sessionId);
+          return reply({ ok: true, closed: true });
+        }
+
+        if (op === "resetGame") {
+          const reset = await resetStartedSessions(lobbyId);
+          return reply({ ok: true, reset });
+        }
+
+        return reply({ error: "Unknown operation" }, 400);
+      } catch (e) {
+        console.error("friendly-moderate failed:", e instanceof Error ? e.message : e);
+        return reply({ error: "Moderation temporarily unavailable" }, 502);
+      }
     }
 
     // ======================================================================
